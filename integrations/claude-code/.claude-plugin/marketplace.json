@@ -1,5 +1,5 @@
 {
-  "$schema": "https://json.schemastore.org/claude-code-plugin-marketplace",
+  "$schema": "https://www.schemastore.org/claude-code-marketplace.json",
   "name": "repofacts",
   "description": "repofacts — verify the GitHub repos an AI recommended, before you trust or install them. Checks existence (models hallucinate repo names and attackers register them), real star count versus how confidently it was recommended, whether the licence grants any rights, maintenance, platform fitness, security posture, project quality, and what installing it would actually pull in.",
   "version": "0.1.0",
