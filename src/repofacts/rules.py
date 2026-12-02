@@ -52,13 +52,18 @@ _PERMISSIVE_IDS: frozenset[str] = frozenset({
     "W3C", "W3C-Software-and-Document",
     "AFL-3.0", "Artistic-2.0",
     "MS-PL",
-    "MPL-2.0", "EPL-2.0", "EPL-1.0",
-    "LGPL-2.1", "LGPL-3.0", "LGPL-2.0",
-    "EUPL-1.2", "EUPL-1.1",
     "PSF-2.0", "Python-2.0",
     "NCSA",
     "OFL-1.1", "OFL-1.0",
     "BSL-1.0", "BSL",
+})
+# Weak / file- or library-level copyleft — modifications to the library or
+# covered files must be shared, without infecting separate linking code.
+_WEAK_COPYLEFT_IDS: frozenset[str] = frozenset({
+    "MPL-2.0",
+    "EPL-2.0", "EPL-1.0",
+    "LGPL-2.1", "LGPL-3.0", "LGPL-2.0",
+    "EUPL-1.2", "EUPL-1.1",
 })
 # Strong copyleft — fine for end users, less so for embedded proprietary work.
 _COPYLEFT_IDS: frozenset[str] = frozenset({
@@ -99,7 +104,8 @@ def classify_licence(
         ``UNRECOGNISED``     — file exists but neither GitHub nor the
                                heuristics could identify it (CAUTION: caller
                                decides)
-        ``PERMISSIVE``       — MIT, Apache, BSD, MPL, …
+        ``PERMISSIVE``       — MIT, Apache, BSD, …
+        ``WEAK_COPYLEFT``    — LGPL, MPL, EPL, EUPL
         ``COPYLEFT``         — GPL
         ``NETWORK_COPYLEFT`` — AGPL, SSPL
         ``SOURCE_AVAILABLE`` — BSL, ELv2, Commons Clause
@@ -127,11 +133,14 @@ def classify_licence(
                 return "SOURCE_AVAILABLE"
         return "UNRECOGNISED"
 
-    if spdx in _NETWORK_COPYLEFT_IDS:
+    spdx_base = re.sub(r"(-only|-or-later)$", "", spdx)
+    if spdx in _NETWORK_COPYLEFT_IDS or spdx_base in _NETWORK_COPYLEFT_IDS:
         return "NETWORK_COPYLEFT"
-    if spdx in _COPYLEFT_IDS:
+    if spdx in _COPYLEFT_IDS or spdx_base in _COPYLEFT_IDS:
         return "COPYLEFT"
-    if spdx in _PERMISSIVE_IDS:
+    if spdx in _WEAK_COPYLEFT_IDS or spdx_base in _WEAK_COPYLEFT_IDS:
+        return "WEAK_COPYLEFT"
+    if spdx in _PERMISSIVE_IDS or spdx_base in _PERMISSIVE_IDS:
         return "PERMISSIVE"
 
     # Some licences are reported under a variant or alias GitHub doesn't
@@ -376,17 +385,19 @@ def assess(
     # ----- Liveness --------------------------------------------------------
 
     yrs_push = _years_since(facts.pushed_at, now)
+    stale_archived = bool(facts.archived and yrs_push is not None and yrs_push > 2.0)
 
     if yrs_push is not None and yrs_push > 1.0:
         # Phase-3: do not STOP on liveness; only CAUTION.
         verdict = _raise(verdict, "CAUTION")
-        reasons.append(f"last push ~{yrs_push:.1f}y ago")
+        if not stale_archived:
+            reasons.append(f"last push ~{yrs_push:.1f}y ago")
 
     # ----- Archived -------------------------------------------------------
 
     if facts.archived:
         # Stale archive → CAUTION; fresh archive → OK with note.
-        if yrs_push is not None and yrs_push > 2.0:
+        if stale_archived:
             verdict = _raise(verdict, "CAUTION")
             if facts.moved_to:
                 reasons.append(
@@ -397,7 +408,10 @@ def assess(
                     f"archived, last push ~{yrs_push:.1f}y ago; check for successor"
                 )
         else:
-            reasons.append("archived (no successor known)")
+            if facts.moved_to:
+                reasons.append(f"archived; moved to {facts.moved_to}")
+            else:
+                reasons.append("archived (no successor known)")
 
     # ----- Fork blindness -------------------------------------------------
 

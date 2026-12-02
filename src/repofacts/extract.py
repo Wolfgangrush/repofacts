@@ -89,6 +89,64 @@ _BARE_REPO_STOPWORDS = frozenset({
 })
 
 
+# GitHub top-level route segments that are NOT repository owners.
+_RESERVED_GITHUB_ROUTES = frozenset({
+    "about", "advisories", "apps", "collections", "contact",
+    "customer-stories", "edu", "enterprise", "events", "explore",
+    "features", "issues", "join", "login", "logout", "marketplace",
+    "new", "nonprofits", "notifications", "organizations", "orgs",
+    "pricing", "pulls", "readme", "resources", "search", "security",
+    "settings", "site", "solutions", "sponsors", "team", "topics",
+    "trending", "users",
+})
+
+# Backticked `owner/repo` pairs that are filesystem paths or MIME types,
+# not GitHub repositories.
+_BACKTICK_PATH_PREFIXES = frozenset({
+    "api", "app", "apps", "assets", "benchmarks", "bin", "build", "cmd",
+    "config", "configs", "controllers", "dev", "dist", "doc", "docs",
+    "etc", "example", "examples", "fixtures", "helpers", "home",
+    "include", "integrations", "internal", "lib", "libs", "mnt",
+    "models", "modules", "node_modules", "opt", "out", "packages",
+    "pkg", "pkgs", "proc", "public", "scripts", "share", "spec",
+    "specs", "src", "static", "sys", "target", "templates", "test",
+    "testdata", "tests", "tmp", "tools", "usr", "utils", "var",
+    "vendor", "views",
+})
+
+_BACKTICK_FILE_EXTENSIONS = (
+    ".py", ".pyi", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".go", ".rs",
+    ".rb", ".java", ".c", ".cpp", ".cc", ".h", ".hpp", ".cs", ".php",
+    ".sh", ".bash", ".zsh", ".md", ".txt", ".rst", ".json", ".yaml",
+    ".yml", ".toml", ".ini", ".cfg", ".conf", ".xml", ".html", ".htm",
+    ".css", ".scss", ".sql", ".lock", ".env", ".log", ".png", ".jpg",
+    ".jpeg", ".gif", ".svg", ".ico", ".pdf", ".zip", ".tar", ".gz",
+    ".whl", ".jar", ".exe", ".dll", ".so", ".dylib",
+)
+
+_MIME_TYPES = frozenset({
+    "application", "audio", "font", "image", "message", "model",
+    "multipart", "text", "video",
+})
+
+
+def _is_non_repo_backtick_pair(owner: str, repo: str) -> bool:
+    """Return True if a backticked ``a/b`` looks like a path, MIME type, or prose."""
+    o = owner.lower()
+    r = _clean_repo(repo).lower()
+    if not o or not r:
+        return True
+    if o in _BACKTICK_PATH_PREFIXES:
+        return True
+    if o in _MIME_TYPES:
+        return True
+    if r.endswith(_BACKTICK_FILE_EXTENSIONS):
+        return True
+    if _bare_pair_reject_reason(owner, repo) is not None:
+        return True
+    return False
+
+
 _PUNCT = ".,;:!?)]}'\"`"
 
 
@@ -144,19 +202,44 @@ def _bare_pair_reject_reason(owner: str, repo: str) -> str | None:
 
 
 def _extract_high_confidence(
-    text: str, refs: dict[str, RepoRef]
+    text: str, refs: dict[str, RepoRef], skips: list[Skip]
 ) -> None:
     """Walk the input line by line applying the three high-confidence rules."""
     for idx, line in enumerate(text.splitlines(), start=1):
         for m in _MARKDOWN_LINK.finditer(line):
-            _add_ref(refs, m.group("md_owner"), m.group("md_repo"), m.group(0), idx)
+            owner = m.group("md_owner")
+            if owner.lower() in _RESERVED_GITHUB_ROUTES:
+                skips.append(Skip(
+                    raw=m.group(0),
+                    reason="non-repository GitHub URL — not checked",
+                    line_no=idx,
+                ))
+                continue
+            _add_ref(refs, owner, m.group("md_repo"), m.group(0), idx)
         for m in _GITHUB_URL.finditer(line):
             # Skip — already covered by the markdown link above, which captures
             # the full ``[text](url)`` as raw_mention. Dedup happens in
             # ``_add_ref``.
-            _add_ref(refs, m.group("owner"), m.group("repo"), m.group(0), idx)
+            owner = m.group("owner")
+            if owner.lower() in _RESERVED_GITHUB_ROUTES:
+                skips.append(Skip(
+                    raw=m.group(0),
+                    reason="non-repository GitHub URL — not checked",
+                    line_no=idx,
+                ))
+                continue
+            _add_ref(refs, owner, m.group("repo"), m.group(0), idx)
         for m in _BACKTICK_PAIR.finditer(line):
-            _add_ref(refs, m.group("bt_owner"), m.group("bt_repo"), m.group(0), idx)
+            bt_owner = m.group("bt_owner")
+            bt_repo = m.group("bt_repo")
+            if _is_non_repo_backtick_pair(bt_owner, bt_repo):
+                skips.append(Skip(
+                    raw=m.group(0),
+                    reason="looks like a file path or MIME type, not a repo — not checked",
+                    line_no=idx,
+                ))
+                continue
+            _add_ref(refs, bt_owner, bt_repo, m.group(0), idx)
 
 
 def _extract_bare_pairs(
@@ -246,10 +329,9 @@ def extract_refs(text: str, loose: bool = False) -> tuple[list[RepoRef], list[Sk
         silently dropped.
     """
     refs: dict[str, RepoRef] = {}
-
-    _extract_high_confidence(text, refs)
-
     skips: list[Skip] = []
+
+    _extract_high_confidence(text, refs, skips)
 
     _extract_bare_pairs(text, refs, skips, loose)
 

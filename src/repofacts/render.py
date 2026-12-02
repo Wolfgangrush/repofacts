@@ -15,6 +15,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from . import __version__
 from .models import Assessment, Finding, Skip
 
 
@@ -22,29 +23,48 @@ from .models import Assessment, Finding, Skip
 
 # GitHub PAT/OAuth shapes:
 #   ghp_xxx, gho_xxx, ghu_xxx, ghs_xxx, ghr_xxx   (≥36 alnum chars)
+#   github_pat_xxx                                (≥36 alnum/underscore chars)
 # Also catch tokens that may be embedded in URLs.
 _TOKEN_PATTERNS = [
     re.compile(r"gh[poushr]_[A-Za-z0-9]{36,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{36,}"),
     re.compile(r"x-access-token:[^@\s]+@"),
 ]
+
+# ANSI CSI / OSC / 2-byte ESC sequences and non-printable control chars.
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 # A single sentinel substitution for all redactions.
 _REDACTED = "[REDACTED]"
 
 
 def _scrub(s: str | None) -> str | None:
-    """Replace any token-shaped substring in ``s`` with ``[REDACTED]``.
+    """Replace token-shaped substrings and strip terminal control sequences.
 
-    Returns ``None`` unchanged. Always returns a new string when ``s`` is
-    non-None and contained a token-shaped substring; otherwise ``s``
-    itself.
+    Returns ``None`` unchanged.
     """
     if s is None:
         return s
     out = s
     for pat in _TOKEN_PATTERNS:
         out = pat.sub(_REDACTED, out)
+    out = _ANSI_ESCAPE_RE.sub("", out)
+    out = _CONTROL_CHAR_RE.sub("", out)
     return out
+
+
+def _single_line(s: str | None) -> str:
+    """Scrub and collapse newlines/tabs to spaces for single-line output."""
+    cleaned = _scrub(s) or ""
+    return re.sub(r"[\r\n\t]+", " ", cleaned)
+
+
+def _md_cell(s: str | None) -> str:
+    """Sanitise a string for placement inside a pipe-delimited Markdown cell."""
+    return _single_line(s).replace("|", "\\|")
 
 
 def _scrub_list(items: list[str] | None) -> list[str]:
@@ -88,7 +108,7 @@ def _format_security_section(security_report: Any) -> list[str]:
             continue
         status = _STATUS_LABEL.get(fnd.status, fnd.status)
         severity = fnd.severity or ""
-        reason = _scrub(fnd.reason) or ""
+        reason = _single_line(fnd.reason)
         lines.append(
             f"    - {fnd.name}  [{status}]  {severity}  {reason}".rstrip()
         )
@@ -105,7 +125,7 @@ def _format_quality_section(quality_report: Any) -> list[str]:
         if not isinstance(fnd, Finding):
             continue
         status = _STATUS_LABEL.get(fnd.status, fnd.status)
-        reason = _scrub(fnd.reason) or ""
+        reason = _single_line(fnd.reason)
         lines.append(
             f"    - {fnd.name}  [{status}]  {reason}".rstrip()
         )
@@ -123,7 +143,7 @@ def _format_install_section(install_sim: Any) -> list[str]:
     """
     lines: list[str] = ["  INSTALL SIMULATION:"]
     total = getattr(install_sim, "total_deps", 0) or 0
-    surface = _scrub(getattr(install_sim, "surface_note", "") or "") or ""
+    surface = _single_line(getattr(install_sim, "surface_note", "") or "")
     lines.append(f"    - declared dependency count: {total}")
     if surface:
         lines.append(f"    - surface: {surface}")
@@ -132,8 +152,8 @@ def _format_install_section(install_sim: Any) -> list[str]:
     if hooks:
         lines.append(f"    - install-time execution findings ({len(hooks)}):")
         for h in hooks:
-            quote = _scrub(getattr(h, "quote", "") or "") or ""
-            source = _scrub(getattr(h, "source", "") or "") or ""
+            quote = _single_line(getattr(h, "quote", "") or "")
+            source = _single_line(getattr(h, "source", "") or "")
             kind = getattr(h, "kind", "") or ""
             name = getattr(h, "name", "") or ""
             line_no = getattr(h, "line_no", None)
@@ -234,7 +254,7 @@ def _format_deep_block(
     """Render one repo's full deep block under its table row."""
     lines: list[str] = []
     if getattr(deep, "fetch_error", None):
-        lines.append(f"  (deep fetch error: {_scrub(deep.fetch_error) or ''})")
+        lines.append(f"  (deep fetch error: {_single_line(deep.fetch_error)})")
     if getattr(deep, "security_report", None) is not None:
         lines.extend(_format_security_section(deep.security_report))
     if getattr(deep, "quality_report", None) is not None:
@@ -272,11 +292,11 @@ def format_table(
     for a in sorted_assessments:
         rows.append([
             a.verdict,
-            a.ref.full_name,
+            _single_line(a.ref.full_name),
             "—" if a.facts.stars is None else str(a.facts.stars),
             a.licence_class,
             a.platform_check,
-            _scrub("; ".join(a.reasons)) if a.reasons else "—",
+            _single_line("; ".join(a.reasons)) if a.reasons else "—",
         ])
 
     widths = [len(c) for c in cols]
@@ -289,7 +309,7 @@ def format_table(
     out: list[str] = []
     out.append(sep.join(c.ljust(widths[i]) for i, c in enumerate(cols)))
     out.append(sep.join("-" * widths[i] for i in range(len(cols))))
-    for r, a in zip(rows, sorted_assessments):
+    for r, a in zip(rows, sorted_assessments, strict=True):
         out.append(sep.join(r[i].ljust(widths[i]) for i in range(len(cols))))
         if deep_by_full is not None:
             deep = deep_by_full.get(a.ref.full_name.lower())
@@ -302,8 +322,8 @@ def format_table(
         out.append("skipped:")
         for s in skips:
             out.append(
-                f"  {_scrub(s.raw) or ''} (line {s.line_no}): "
-                f"{_scrub(s.reason) or ''}"
+                f"  {_single_line(s.raw)} (line {s.line_no}): "
+                f"{_single_line(s.reason)}"
             )
 
     return "\n".join(out)
@@ -675,7 +695,7 @@ def format_json(
         assessments_out.append(item)
 
     obj = {
-        "version": "0.1.0",
+        "version": __version__,
         "generated_at_utc": generated_at or datetime.now(timezone.utc).isoformat(),
         "licence_as_of_utc": licence_as_of,
         "partial": partial,
@@ -722,8 +742,9 @@ def format_markdown(
         stars = "—" if a.facts.stars is None else str(a.facts.stars)
         reason = "; ".join(a.reasons) if a.reasons else "—"
         out.append(
-            f"| {a.verdict} | {a.ref.full_name} | {stars} | {a.licence_class} "
-            f"| {a.platform_check} | {_scrub(reason) or ''} |"
+            f"| {_md_cell(a.verdict)} | {_md_cell(a.ref.full_name)} | {stars} "
+            f"| {_md_cell(a.licence_class)} | {_md_cell(a.platform_check)} "
+            f"| {_md_cell(reason)} |"
         )
 
     if deep_by_full:
@@ -734,10 +755,10 @@ def format_markdown(
             if deep is None:
                 continue
             out.append("")
-            out.append(f"### {a.ref.full_name}")
+            out.append(f"### {_single_line(a.ref.full_name)}")
             if getattr(deep, "fetch_error", None):
                 out.append(
-                    f"- _deep fetch error_: `{_scrub(deep.fetch_error) or ''}`"
+                    f"- _deep fetch error_: `{_single_line(deep.fetch_error)}`"
                 )
             sec = getattr(deep, "security_report", None)
             if sec is not None:
@@ -748,7 +769,7 @@ def format_markdown(
                         continue
                     out.append(
                         f"- `{fnd.name}` [{fnd.status}] {fnd.severity} — "
-                        f"{_scrub(fnd.reason) or ''}"
+                        f"{_single_line(fnd.reason)}"
                     )
             qua = getattr(deep, "quality_report", None)
             if qua is not None:
@@ -759,7 +780,7 @@ def format_markdown(
                         continue
                     out.append(
                         f"- `{fnd.name}` [{fnd.status}] — "
-                        f"{_scrub(fnd.reason) or ''}"
+                        f"{_single_line(fnd.reason)}"
                     )
             inst = getattr(deep, "install_sim", None)
             if inst is not None:
@@ -776,9 +797,9 @@ def format_markdown(
                     )
                     for h in hooks:
                         out.append(
-                            f"  - `{h.kind}/{_scrub(h.name) or ''}` from "
-                            f"`{_scrub(h.source) or ''}`: "
-                            f"\"{_scrub(h.quote) or ''}\""
+                            f"  - `{h.kind}/{_single_line(h.name)}` from "
+                            f"`{_single_line(h.source)}`: "
+                            f"\"{_single_line(h.quote)}\""
                         )
                 floating = list(getattr(inst, "floating", None) or [])
                 if floating:
@@ -812,8 +833,8 @@ def format_markdown(
         out.append("")
         for s in skips:
             out.append(
-                f"- `{_scrub(s.raw) or ''}` (line {s.line_no}): "
-                f"{_scrub(s.reason) or ''}"
+                f"- `{_single_line(s.raw)}` (line {s.line_no}): "
+                f"{_single_line(s.reason)}"
             )
 
     return "\n".join(out)

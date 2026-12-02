@@ -17,6 +17,7 @@ LOW, INFO.
 
 from __future__ import annotations
 
+import json
 import re
 
 from .models import (
@@ -407,17 +408,28 @@ def _check_dependency_update_tool(sec):
 # 10. InstallTimeExecution
 # ---------------------------------------------------------------------------
 
-_RE_PACKAGE_INSTALL_SCRIPTS = re.compile(
-    r"\"(?:postinstall|preinstall|install|prepare)\"\s*:\s*\"")
+_INSTALL_TIME_SCRIPTS = frozenset({"postinstall", "preinstall", "install", "prepare"})
 
 
 def _package_json_has_install_script(text):
     """Return True if a package.json declares an install-time script."""
-    return bool(_RE_PACKAGE_INSTALL_SCRIPTS.search(text))
+    try:
+        data = json.loads(text)
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    scripts = data.get("scripts")
+    if not isinstance(scripts, dict):
+        return False
+    return any(
+        k in _INSTALL_TIME_SCRIPTS and isinstance(scripts[k], str)
+        for k in scripts
+    )
 
 
 _RE_SETUP_PY_CMDCLASS = re.compile(
-    r"cmdclass\s*=\s*\{[^}]*\"install\"", re.DOTALL)
+    r"cmdclass\s*=\s*\{[^}]*(['\"])install\1", re.DOTALL)
 _RE_SETUP_PY_DANGEROUS = re.compile(
     r"(?:^|\n)\s*(?:os\.system\s*\(|subprocess\.[A-Za-z_]+\s*\(|"
     r"exec\s*\(|eval\s*\()")

@@ -117,7 +117,13 @@ def _check_tests_present(q):
 
 def _check_ci_configured(q):
     """Is there at least one GitHub Actions workflow?"""
+    if q.workflow_paths is None:
+        return _f("CIConfigured", STATUS_UNCHECKED, SEV_INFO,
+                  "no workflow list fetched")
     if not q.workflow_paths and not q.workflow_files:
+        if getattr(q, "has_workflows_dir", None) is False:
+            return _f("CIConfigured", STATUS_FAIL, SEV_LOW,
+                      "no .github/workflows present")
         return _f("CIConfigured", STATUS_UNCHECKED, SEV_INFO,
                   "no workflow list fetched")
     count = max(len(q.workflow_paths), len(q.workflow_files))
@@ -192,7 +198,8 @@ def _has_dir_with_name(q, names):
 
 def _check_documentation(q):
     """README length, docs/ dir, examples/ dir."""
-    if q.readme_length is None and not q.tree_entries:
+    has_tree = bool(q.tree_entries)
+    if q.readme_length is None and not has_tree:
         return _f("Documentation", STATUS_UNCHECKED, SEV_INFO,
                   "no README or tree fetched")
     parts: list[str] = []
@@ -216,7 +223,15 @@ def _check_documentation(q):
         parts.append("README is short (" + str(readme_len) + " chars)")
     else:
         parts.append("no README")
-    if _has_dir_with_name(q, _DOC_DIR_NAMES):
+    if not has_tree:
+        parts.append("tree not fetched (docs/ and examples/ unchecked)")
+        if readme_len == 0:
+            return _f("Documentation", STATUS_FAIL, SEV_LOW, "; ".join(parts))
+        if readme_len >= 1000:
+            return _f("Documentation", STATUS_UNCHECKED, SEV_INFO, "; ".join(parts))
+        return _f("Documentation", STATUS_WARN, SEV_LOW, "; ".join(parts))
+    has_docs = _has_dir_with_name(q, _DOC_DIR_NAMES)
+    if has_docs:
         parts.append("docs/ present")
     else:
         parts.append("no docs/ dir")
@@ -224,7 +239,7 @@ def _check_documentation(q):
         parts.append("examples/ present")
     else:
         parts.append("no examples/ dir")
-    if readme_len >= 1000 and _has_dir_with_name(q, _DOC_DIR_NAMES):
+    if readme_len >= 1000 and has_docs:
         return _f("Documentation", STATUS_PASS, SEV_INFO, "; ".join(parts))
     if readme_len == 0:
         return _f("Documentation", STATUS_FAIL, SEV_LOW, "; ".join(parts))
@@ -279,7 +294,7 @@ def _check_release_cadence(q, now):
                   "no releases in the trailing 12 months")
     # Gaps: max gap in days between consecutive recent releases.
     max_gap = 0
-    for prev, nxt in zip(recent, recent[1:]):
+    for prev, nxt in zip(recent, recent[1:], strict=False):
         gap = (nxt - prev).days
         if gap > max_gap:
             max_gap = gap
@@ -357,8 +372,8 @@ def _check_issue_responsiveness(q):
         return _f("IssueResponsiveness", STATUS_WARN, SEV_LOW,
                   "median first-response " + f"{median:.1f}" + " h across "
                   + str(len(q.issue_response_hours)) + " issue(s)")
-    return _f("IssueResponsiveness", STATUS_WARN, SEV_LOW,
-              "median first-response " + f"{median:.1f}" + " h across "
+    return _f("IssueResponsiveness", STATUS_FAIL, SEV_LOW,
+              "slow median first-response (>1w): " + f"{median:.1f}" + " h across "
               + str(len(q.issue_response_hours)) + " issue(s)")
 
 
@@ -519,18 +534,27 @@ def _count_go_deps(text):
         s = line.strip()
         if not s:
             continue
-        if s.startswith("require ("):
+        if s.startswith("require") and "(" in s and ")" not in s:
             in_require = True
+            tail = s.split("(", 1)[1].strip()
+            if tail:
+                n += 1
+            continue
+        if s.startswith("require") and "(" in s and ")" in s:
+            tail = s.split("(", 1)[1].rsplit(")", 1)[0].strip()
+            if tail:
+                n += 1
             continue
         if s == ")" and in_require:
             in_require = False
             continue
-        if s.startswith("require ") or in_require:
-            # ``require foo v1.2.3`` or single-line ``require foo v1.2.3``
+        if in_require:
             parts = s.split()
-            if in_require and parts and parts[0] != "require":
+            if parts and parts[0] != "require":
                 n += 1
-            elif s.startswith("require ") and len(parts) >= 3:
+        elif s.startswith(("require ", "require\t")):
+            parts = s.split()
+            if len(parts) >= 3 and parts[0] == "require":
                 n += 1
     return n
 

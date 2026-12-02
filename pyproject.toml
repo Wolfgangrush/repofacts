@@ -2,6 +2,9 @@
 name = "repofacts"
 version = "0.1.0"
 description = "Verify the GitHub repos an AI recommended: real, licensed, alive, runnable."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "repofacts maintainers" }]
 requires-python = ">=3.11"
 dependencies = []
 

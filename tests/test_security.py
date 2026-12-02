@@ -469,6 +469,23 @@ def test_install_time_execution_survives_a_malformed_manifest():
     assert "pkg/package.json" in f.reason, f
 
 
+def test_install_time_execution_ignores_dependencies_named_install_or_prepare():
+    """Dependencies named 'install' or 'prepare' must not trigger InstallTimeExecution."""
+    pkg = json.dumps({
+        "name": "app",
+        "dependencies": {"install": "^0.13.0", "prepare": "^1.0.0"},
+        "scripts": {"test": "pytest"},
+    })
+    f = _check_install_time_execution(_facts(manifests={"package.json": pkg}))
+    assert f.status == STATUS_PASS, f
+
+
+def test_install_time_execution_detects_single_quoted_setup_py_cmdclass():
+    setup_py = "from setuptools import setup\nsetup(name='x', cmdclass={'install': Custom})\n"
+    f = _check_install_time_execution(_facts(manifests={"setup.py": setup_py}))
+    assert f.status == STATUS_FAIL and f.severity == SEV_HIGH, f
+
+
 # ---------------------------------------------------------------------------
 # Maintained — the only time-dependent check
 # ---------------------------------------------------------------------------

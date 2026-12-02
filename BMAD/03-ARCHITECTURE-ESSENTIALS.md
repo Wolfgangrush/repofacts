@@ -25,8 +25,8 @@ Takes repos an AI recommended, asks GitHub the truth, prints a verdict per repo.
 `text → refs → facts (threaded) → assessments → render`
 
 ## Verdicts
-- `STOP` — does not exist · no licence file at all · archived · hard platform mismatch
-- `CAUTION` — dead >1y · AGPL/source-available · tiny star count vs claimed rank · ambiguous platform
+- `STOP` — does not exist · disabled · no licence file at all
+- `CAUTION` — dead >1y · stale archive (>2y) · AGPL/source-available/unrecognised licence · multiple licence files · low-star fork · tiny star count (<25) · platform mismatch · claim mismatch
 - `OK` — none of the above
 
 ## Licence classes

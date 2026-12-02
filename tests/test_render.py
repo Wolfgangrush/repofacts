@@ -188,7 +188,7 @@ def test_token_never_leaks_in_any_output_mode():
         outputs.append(("json", format_json([assessment], [skip], "2026-01-01", deep_by_full=deep_arg)))
         outputs.append(("md", format_markdown([assessment], [skip], "2026-01-01", deep_by_full=deep_arg)))
 
-    for name, text in outputs:
+    for _name, text in outputs:
         assert_clean(text)
 
     # prove the scrubber actually fired (rather than fields being silently dropped)
@@ -495,3 +495,27 @@ def test_scrub_leaves_clean_text_untouched_and_handles_none():
     assert _scrub("ghp_tooshort") == "ghp_tooshort"
     # long non-token strings should be untouched
     assert _scrub("a" * 200) == "a" * 200
+
+
+def test_scrub_strips_fine_grained_pat_and_ansi_control_sequences():
+    fg_pat = "github_pat_" + "A1b2C3d4E5f6G7h8I9j0_" + "Z" * 30
+    assert _scrub(f"token={fg_pat}") == "token=[REDACTED]"
+    assert _scrub("ok\x1b[31mRED\x1b[0m\x07\x00!") == "okRED!"
+
+
+def test_markdown_escapes_pipes_and_newlines_and_json_uses_version():
+    from repofacts import __version__
+
+    a = make_assessment(
+        verdict="CAUTION",
+        reasons=["bad | pipe\nline2", "\x1b[31mansi\x1b[0m"],
+    )
+    md = format_markdown([a], [], "2026-01-01")
+    data_rows = [line for line in md.splitlines() if line.startswith("| CAUTION ")]
+    assert len(data_rows) == 1
+    assert "bad \\| pipe line2" in data_rows[0]
+    assert "\x1b" not in md
+
+    obj = json.loads(format_json([a], [], "2026-01-01"))
+    assert obj["version"] == __version__
+    assert "\x1b" not in obj["assessments"][0]["reasons"][1]

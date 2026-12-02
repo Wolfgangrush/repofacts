@@ -2,7 +2,9 @@
 repo-move handling, rate-limit signalling, and token-leak prevention."""
 import base64
 import dataclasses
+import http.client
 import json
+from datetime import datetime, timezone
 
 import pytest
 
@@ -361,7 +363,9 @@ def test_validate_token_shape_boundaries():
     assert v("ghp_" + "A" * 255) is True          # no upper bound
     assert v("ghx_" + "A" * 36) is False          # unknown prefix letter
     assert v("gh_" + "A" * 36) is False           # missing prefix letter
-    assert v("github_pat_" + "A" * 36) is False   # fine-grained PAT: not this shape
+    assert v("github_pat_" + "A" * 36) is True    # fine-grained PAT is accepted
+    assert v("github_pat_" + "A" * 22 + "_" + "B" * 59) is True
+    assert v("github_pat_tooshort") is False
     assert v("ghp_" + "A" * 30 + "-!@#$%") is False  # non-alphanumeric body
     assert v("") is False
     assert v(None) is False
@@ -594,3 +598,223 @@ def test_fetch_repo_metadata_200_populates_and_returns_repofacts(monkeypatch):
     # readme_status must still be the un-fetched default: metadata alone
     # never implies the README was checked.
     assert facts.readme_status != "fetched"
+
+
+# ----- F-01 / F-18: fetch_repo_readme, fetch_facts, fetch_all, fetch_deep_facts
+
+
+def test_fetch_repo_readme_unwraps_base64_envelope(monkeypatch):
+    _nuke_sleep(monkeypatch)
+    readme_md = "# My Repo\n\nHello world.\n"
+    envelope = json.dumps({
+        "name": "README.md",
+        "encoding": "base64",
+        "content": base64.encodebytes(readme_md.encode()).decode(),
+    }).encode()
+    conn = FakeConn([FakeResponse(200, envelope, {"Content-Type": "application/json"})])
+    client = github.GitHubClient(token=VALID_TOKEN, conn=conn)
+    status, text = github.fetch_repo_readme(client, "owner", "repo")
+    assert status == "fetched"
+    assert text == readme_md
+
+
+def test_fetch_repo_readme_raw_404_and_binary(monkeypatch):
+    _nuke_sleep(monkeypatch)
+    c1 = github.GitHubClient(conn=FakeConn([FakeResponse(200, b"# Raw README")]))
+    assert github.fetch_repo_readme(c1, "o", "r") == ("fetched", "# Raw README")
+
+    c2 = github.GitHubClient(conn=FakeConn([FakeResponse(404, b"{}")]))
+    assert github.fetch_repo_readme(c2, "o", "r") == ("missing", None)
+
+    c3 = github.GitHubClient(
+        conn=FakeConn([FakeResponse(200, b"\x00\x01", {"Content-Type": "application/octet-stream"})])
+    )
+    assert github.fetch_repo_readme(c3, "o", "r") == ("binary", None)
+
+
+def test_fetch_facts_populates_readme_and_skips_missing_repo(monkeypatch):
+    _nuke_sleep(monkeypatch)
+    meta = json.dumps({"stargazers_count": 10, "default_branch": "main"}).encode()
+    readme_body = "See LICENSES/MIT.txt for terms."
+    envelope = json.dumps({
+        "encoding": "base64",
+        "content": base64.b64encode(readme_body.encode()).decode(),
+    }).encode()
+    client = github.GitHubClient(
+        token=VALID_TOKEN,
+        conn=FakeConn([FakeResponse(200, meta), FakeResponse(200, envelope)]),
+    )
+    facts = github.fetch_facts(client, RepoRef("o", "r", "o/r"))
+    assert facts.exists is True
+    assert facts.readme_status == "fetched"
+    assert facts.readme_text == readme_body
+    assert facts.readme_license_files == ["LICENSES/MIT.txt"]
+
+    # 404 repo skips README fetch entirely.
+    conn404 = FakeConn([FakeResponse(404, b"{}")])
+    facts404 = github.fetch_facts(github.GitHubClient(conn=conn404), RepoRef("o", "missing", "o/missing"))
+    assert facts404.exists is False
+    assert len(conn404.requests) == 1
+
+
+def test_fetch_all_deep_budget_and_rate_limit_partial(monkeypatch):
+    _nuke_sleep(monkeypatch)
+    seen_calls = []
+
+    def fake_gate(client, num_refs, calls_per_ref):
+        seen_calls.append((num_refs, calls_per_ref))
+        return True, ""
+
+    monkeypatch.setattr(github, "budget_gate", fake_gate)
+    monkeypatch.setattr(
+        github,
+        "fetch_facts",
+        lambda client, ref, *, want_readme=True: RepoFacts(owner=ref.owner, repo=ref.repo, exists=True),
+    )
+    facts_list, partial = github.fetch_all([RepoRef("o", "r", "o/r")], VALID_TOKEN, workers=1, deep=True)
+    assert len(facts_list) == 1
+    assert partial is False
+    assert seen_calls == [(1, 2 + github.DEEP_CALLS_PER_REF)]
+
+    def raise_rl(client, ref, *, want_readme=True):
+        raise github.RateLimitError(reset=123)
+
+    monkeypatch.setattr(github, "fetch_facts", raise_rl)
+    facts_rl, partial_rl = github.fetch_all([RepoRef("o", "r", "o/r")], VALID_TOKEN, workers=1)
+    assert partial_rl is True
+    assert facts_rl[0].exists is False
+    assert "rate limited" in (facts_rl[0].error or "")
+
+
+def test_fetch_deep_facts_populates_fields_and_propagates_rate_limit(monkeypatch):
+    _nuke_sleep(monkeypatch)
+    now = datetime(2026, 8, 24, tzinfo=timezone.utc)
+    facts = RepoFacts(owner="o", repo="r", exists=True, default_branch="main", readme_text="# Hi")
+
+    def jresp(obj, status=200):
+        return FakeResponse(status, json.dumps(obj).encode())
+
+    pkg_env = json.dumps({
+        "encoding": "base64",
+        "content": base64.b64encode(b'{"dependencies":{"left-pad":"1.3.0"}}').decode(),
+    }).encode()
+    wf_env = json.dumps({
+        "encoding": "base64",
+        "content": base64.b64encode(b"on: push\n").decode(),
+    }).encode()
+
+    responses = [
+        FakeResponse(200, b"sec"),                                    # SECURITY.md
+        jresp({"enabled": True}),                                     # branch protection
+        jresp([{"week": 1, "total": 4}]),                             # commit_activity
+        FakeResponse(200, b"dep"),                                    # dependabot
+        FakeResponse(404, b""), FakeResponse(404, b""),
+        FakeResponse(404, b""), FakeResponse(404, b""),
+        FakeResponse(404, b""), FakeResponse(404, b""),               # renovate (6 paths)
+        jresp([{"tag_name": "v1.0.0"}]),                              # releases
+        jresp({"tree": [{"path": "package.json", "type": "blob"}]}),  # tree
+        jresp([{"path": ".github/workflows/ci.yml"}]),                # workflow_paths
+        FakeResponse(200, wf_env),                                    # workflow content
+        jresp([{"login": "alice", "contributions": 5}]),              # contributors
+        FakeResponse(200, pkg_env),                                   # manifest package.json
+        jresp([{"name": "v1.0.0"}]),                                  # tags
+        FakeResponse(200, b"changelog"),                              # CHANGELOG.md
+        jresp([{"author": {"login": "alice"}}]),                      # recent_commits
+        jresp([]),                                                    # issues
+        jresp({"object": {"sha": "abc123"}}),                         # head_sha
+        jresp({"check_runs": [{"conclusion": "success"}]}),           # check_runs
+    ]
+    client = github.GitHubClient(token=VALID_TOKEN, conn=FakeConn(responses))
+    deep = github.fetch_deep_facts(client, "o", "r", facts=facts, now=now)
+    assert deep.has_security_policy is True
+    assert deep.has_workflows_dir is True
+    assert deep.workflow_paths == [".github/workflows/ci.yml"]
+    assert deep.workflow_files == {".github/workflows/ci.yml": "on: push\n"}
+    assert deep.manifests == {"package.json": '{"dependencies":{"left-pad":"1.3.0"}}'}
+    assert deep.readme_length == 4
+    assert deep.latest_check_conclusion == "success"
+    assert deep.error is None
+
+    # RateLimitError must propagate out of fetch_deep_facts instead of being swallowed.
+    rl_headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1700000000"}
+    rl_client = github.GitHubClient(
+        token=VALID_TOKEN,
+        conn=FakeConn([FakeResponse(403, b"{}", rl_headers)]),
+    )
+    with pytest.raises(github.RateLimitError):
+        github.fetch_deep_facts(rl_client, "o", "r", facts=facts, now=now)
+
+
+def test_list_workflow_paths_distinguishes_404_from_error(monkeypatch):
+    _nuke_sleep(monkeypatch)
+    c404 = github.GitHubClient(conn=FakeConn([FakeResponse(404, b"{}")]))
+    assert github._list_workflow_paths(c404, "o", "r") == []
+
+    c500 = github.GitHubClient(conn=FakeConn([FakeResponse(500, b"{}")]))
+    assert github._list_workflow_paths(c500, "o", "r") is None
+
+
+def test_request_reconnects_on_http_exception_and_raises_on_secondary_429(monkeypatch):
+    _nuke_sleep(monkeypatch)
+
+    class FlakyConn(FakeConn):
+        def getresponse(self):
+            raise http.client.BadStatusLine("dropped")
+
+    monkeypatch.setattr(
+        github.http.client,
+        "HTTPSConnection",
+        lambda host, timeout=15.0: FakeConn([FakeResponse(200, b'{"ok": true}')]),
+    )
+    client = github.GitHubClient(token=VALID_TOKEN, conn=FlakyConn())
+    status, _, data = client.get_json("/repos/o/r")
+    assert status == 200 and data == {"ok": True}
+
+    # Persistent 429 without X-RateLimit-Remaining == "0" must still raise RateLimitError.
+    conn429 = FakeConn([
+        FakeResponse(429, b"{}", {"Retry-After": "1"}),
+        FakeResponse(429, b"{}", {"Retry-After": "1"}),
+    ])
+    c429 = github.GitHubClient(token=VALID_TOKEN, conn=conn429)
+    with pytest.raises(github.RateLimitError):
+        c429.get_json("/repos/o/r")
+
+
+def test_discover_token_warns_when_configured_env_is_invalid(monkeypatch, capsys):
+    monkeypatch.setattr(github, "_run_gh_auth_token", lambda: None)
+    token, source = github.discover_token(env={"REPOFACTS_TOKEN": "not-valid"})
+    assert token is None and source == "none"
+    err = capsys.readouterr().err
+    assert "REPOFACTS_TOKEN" in err
+    assert "not-valid" not in err
+
+
+def test_fetch_issue_response_hours_skips_prs_bots_and_author(monkeypatch):
+    _nuke_sleep(monkeypatch)
+    # 10 PRs + 1 real issue: per_page must fetch >10 so the real issue is found.
+    prs = [{"number": i, "pull_request": {}, "created_at": "2026-08-01T00:00:00Z", "comments": 1}
+           for i in range(1, 11)]
+    real_issue = {
+        "number": 11,
+        "user": {"login": "opener"},
+        "created_at": "2026-08-01T00:00:00Z",
+        "comments": 3,
+    }
+    comments = [
+        {"user": {"login": "welcome[bot]", "type": "Bot"}, "created_at": "2026-08-01T00:01:00Z"},
+        {"user": {"login": "opener", "type": "User"}, "created_at": "2026-08-01T01:00:00Z"},
+        {"user": {"login": "maintainer", "type": "User"}, "created_at": "2026-08-01T04:00:00Z"},
+    ]
+    conn = FakeConn([
+        FakeResponse(200, json.dumps(prs + [real_issue]).encode()),
+        FakeResponse(200, json.dumps(comments).encode()),
+    ])
+    client = github.GitHubClient(token=VALID_TOKEN, conn=conn)
+    hours = github._fetch_issue_response_hours(client, "o", "r", max_issues=10)
+    assert hours == [4.0]
+    assert "per_page=50" in conn.requests[0]["url"]
+
+
+def test_user_agent_uses_package_version():
+    assert github.__version__ in github.GitHubClient.USER_AGENT
+    assert "build.rs" in github._MANIFEST_BASENAMES

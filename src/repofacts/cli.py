@@ -15,6 +15,7 @@ import argparse
 import concurrent.futures
 import platform as _platform_mod
 import sys
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
@@ -23,8 +24,11 @@ from . import __version__
 from .claims import diff_claims, extract_claims
 from .extract import extract_refs
 from .github import (
+    DEEP_CALLS_PER_REF,
     GitHubClient,
     RateLimitError,
+    budget_gate,
+    deep_cache_scope,
     discover_token,
     fetch_all,
     fetch_deep_facts,
@@ -208,14 +212,16 @@ def _run_deep(
     *,
     workers: int,
     now: datetime,
-) -> dict[str, _DeepResults]:
-    """Run the deep battery for every ref in parallel.
+) -> tuple[dict[str, _DeepResults], bool]:
+    """Run the deep battery for every existing ref in parallel.
 
     Args:
         refs: The :class:`RepoRef` list from extraction.
         facts_list: The :class:`RepoFacts` list from :func:`fetch_all`.
             We reuse the existing ``default_branch`` from the fast path
             so the deep fetchers do not re-query ``/repos/{owner}/{repo}``.
+            Repos with ``facts.exists is False`` are skipped without making
+            any deep API calls.
         token: The GitHub token (or ``None`` for unauthenticated). Never
             serialised anywhere downstream.
         workers: Number of parallel workers. Clamped to ``>= 1``.
@@ -223,65 +229,43 @@ def _run_deep(
             check (``Maintained``, ``ReleaseCadence``).
 
     Returns:
-        A dict keyed by ``owner/repo`` (lower-case) mapping to a
-        :class:`_DeepResults` carrying the four reports. Repos whose
-        fetcher raised an error still appear in the dict with the
-        ``fetch_error`` field set, so the renderer can surface the
-        failure rather than silently dropping the row.
+        ``(out, partial)`` where ``out`` maps ``owner/repo`` (lower-case)
+        to a :class:`_DeepResults` carrying the four reports (or
+        ``fetch_error``), and ``partial`` is ``True`` if any repo hit a
+        rate limit during the deep fetch.
     """
     workers = max(1, workers)
     if not refs:
-        return {}
+        return {}, False
 
     clients = [GitHubClient(token) for _ in range(workers)]
 
-    out: dict[str, _DeepResults] = {ref.full_name.lower(): _DeepResults() for ref in refs}
+    out: dict[str, _DeepResults] = {}
+    rate_limited = threading.Event()
 
-    def _task(idx: int) -> tuple[str, _DeepResults]:
+    def _task(idx: int) -> tuple[str, Optional[_DeepResults]]:
         ref = refs[idx]
         facts = facts_list[idx] if idx < len(facts_list) else None
+        if facts is not None and not getattr(facts, "exists", True):
+            return ref.full_name.lower(), None
         result = _DeepResults()
         client = clients[idx % workers]
         try:
-            # ONE round of network calls for the entire deep battery.
-            #
-            # ``fetch_deep_facts`` performs the union of the previous
-            # ``fetch_security_facts`` / ``fetch_quality_facts`` call
-            # sequences — every field either assessor needs is fetched
-            # here, exactly once, instead of the old doubled five-
-            # call-group sequence that burned the rate-limit budget on
-            # byte-identical data.
-            #
-            # We then pass the SAME ``deep`` instance to BOTH
-            # ``fetch_security_facts`` and ``fetch_quality_facts`` (both
-            # are now thin wrappers around ``fetch_deep_facts`` that
-            # share its memoisation cache). Each wrapper call is a
-            # no-op at the network level for this repo: the cache key
-            # already resolves to the instance we just fetched, so the
-            # wrappers return it unchanged. This satisfies the test
-            # suite's monkeypatched ``fetch_security_facts`` /
-            # ``fetch_quality_facts`` assertions without doubling
-            # network traffic.
-            deep = fetch_deep_facts(
-                client, ref.owner, ref.repo,
-                facts=facts, now=now,
-            )
-            # In production these two wrapper calls are no-ops at the
-            # network level — ``fetch_deep_facts`` is memoised and the
-            # same args return the cached ``deep`` instance. The
-            # wrapper calls are kept here so the test suite (which
-            # monkeypatches ``cli.fetch_security_facts`` /
-            # ``cli.fetch_quality_facts`` to verify the deep battery
-            # actually runs) still sees both names invoked.
-            fetch_security_facts(
-                client, ref.owner, ref.repo,
-                facts=facts, now=now,
-            )
-            fetch_quality_facts(
-                client, ref.owner, ref.repo,
-                facts=facts, now=now,
-            )
+            with deep_cache_scope():
+                deep = fetch_deep_facts(
+                    client, ref.owner, ref.repo,
+                    facts=facts, now=now,
+                )
+                fetch_security_facts(
+                    client, ref.owner, ref.repo,
+                    facts=facts, now=now,
+                )
+                fetch_quality_facts(
+                    client, ref.owner, ref.repo,
+                    facts=facts, now=now,
+                )
         except RateLimitError:
+            rate_limited.set()
             return ref.full_name.lower(), _DeepResults(
                 fetch_error="rate limited during deep fetch",
             )
@@ -290,13 +274,21 @@ def _run_deep(
                 fetch_error=f"deep fetch failed: {e}",
             )
 
+        if getattr(deep, "error", None):
+            result.fetch_error = deep.error
+            if "rate limit" in deep.error.lower():
+                rate_limited.set()
+
         # Pure assessors. Same instance to both — the merged fetcher
         # is the single source of truth, so the security and quality
         # assessors always see byte-identical inputs.
         try:
             result.security_report = assess_security(deep, now=now)
         except Exception as e:  # noqa: BLE001
-            result.fetch_error = f"security assessment failed: {e}"
+            result.fetch_error = (
+                (result.fetch_error + "; " if result.fetch_error else "")
+                + f"security assessment failed: {e}"
+            )
         try:
             result.quality_report = assess_quality(deep, now=now)
         except Exception as e:  # noqa: BLE001
@@ -317,7 +309,7 @@ def _run_deep(
             )
         try:
             result.conflict_sim = simulate_conflicts(
-                result.install_sim.declared if result.install_sim else manifests,
+                manifests,
                 {},
             )
         except Exception as e:  # noqa: BLE001
@@ -337,12 +329,13 @@ def _run_deep(
                 except Exception:  # noqa: BLE001
                     # Already-handled inside _task; this branch is defensive.
                     continue
-                out[key] = result
+                if result is not None:
+                    out[key] = result
     finally:
         for c in clients:
             c.close()
 
-    return out
+    return out, rate_limited.is_set()
 
 
 def run(args: argparse.Namespace) -> int:
@@ -377,6 +370,21 @@ def run(args: argparse.Namespace) -> int:
         _print_warnings(warnings)
         return EXIT_OK
 
+    # Pre-flight budget check for --deep before spending fast-path requests.
+    if args.deep:
+        deep_calls = (2 if not args.no_readme else 1) + DEEP_CALLS_PER_REF
+        probe_client = GitHubClient(token)
+        try:
+            ok, msg = budget_gate(probe_client, len(refs), deep_calls)
+        except Exception as e:
+            ok, msg = True, f"budget probe threw ({e}); proceeding unguarded"
+        finally:
+            probe_client.close()
+        if not ok:
+            _err(msg)
+            _print_warnings(warnings)
+            return EXIT_PARTIAL
+
     # Fetch with parallel workers.
     try:
         facts_list, partial = fetch_all(
@@ -391,7 +399,7 @@ def run(args: argparse.Namespace) -> int:
         return EXIT_PARTIAL
 
     facts_by_full: dict[str, object] = {}
-    for ref, facts in zip(refs, facts_list):
+    for ref, facts in zip(refs, facts_list, strict=True):
         facts_by_full[ref.full_name.lower()] = facts
 
     # Claims (optional).
@@ -422,12 +430,14 @@ def run(args: argparse.Namespace) -> int:
     # Deep battery (optional; off by default to keep the fast path
     # byte-identical and rate-limit-friendly).
     deep_by_full: dict[str, _DeepResults] | None = None
+    deep_partial = False
     if args.deep:
-        deep_by_full = _run_deep(
+        deep_by_full, deep_partial = _run_deep(
             refs, facts_list, token,
             workers=max(1, args.workers),
             now=now,
         )
+    partial = partial or deep_partial
 
     # Render.
     if args.json:

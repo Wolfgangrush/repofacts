@@ -70,7 +70,13 @@ def test_noassertion_without_marker_is_unrecognised():
 def test_recognised_licences():
     assert classify_licence("MIT", "MIT License", "") == "PERMISSIVE"
     assert classify_licence("AGPL-3.0", "AGPL", "") == "NETWORK_COPYLEFT"
+    assert classify_licence("AGPL-1.0-or-later", "AGPL 1.0", "") == "NETWORK_COPYLEFT"
     assert classify_licence("GPL-3.0", "GPL", "") == "COPYLEFT"
+    assert classify_licence("LGPL-2.1-only", "LGPL 2.1", "") == "WEAK_COPYLEFT"
+    assert classify_licence("LGPL-3.0-or-later", "LGPL 3.0", "") == "WEAK_COPYLEFT"
+    assert classify_licence("MPL-2.0", "MPL 2.0", "") == "WEAK_COPYLEFT"
+    assert classify_licence("EPL-2.0", "EPL 2.0", "") == "WEAK_COPYLEFT"
+    assert classify_licence("EUPL-1.2", "EUPL 1.2", "") == "WEAK_COPYLEFT"
 
 
 # --- the headline case: a low-star repo ranked #1 by a model ---------------
@@ -133,3 +139,13 @@ def test_unchecked_readme_is_not_reported_as_clear():
 def test_missing_repo_is_stop():
     a = _assess(exists=False)
     assert a.verdict == "STOP"
+
+
+def test_archived_fresh_includes_moved_to_and_stale_does_not_duplicate_last_push():
+    fresh = _assess(archived=True, pushed_at="2026-06-01T00:00:00Z", moved_to="new/repo")
+    assert any("moved to new/repo" in r for r in fresh.reasons), fresh.reasons
+    assert not any("no successor known" in r for r in fresh.reasons), fresh.reasons
+
+    stale = _assess(archived=True, pushed_at="2022-01-01T00:00:00Z")
+    last_push_reasons = [r for r in stale.reasons if "last push" in r]
+    assert len(last_push_reasons) == 1, stale.reasons

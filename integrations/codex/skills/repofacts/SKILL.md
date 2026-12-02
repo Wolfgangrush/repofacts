@@ -40,14 +40,13 @@ repofacts --claims <file>
 repofacts --json <file>
 ```
 
-Not installed? `uv tool install repofacts` or `pipx install repofacts`. Zero dependencies.
+Not installed? Not on PyPI yet — from a checkout run `uv tool install .` (or `PYTHONPATH=src python3 -m repofacts <file>`). Zero runtime dependencies.
 
 ## Reading the output
 
-- **STOP** — does not exist · no licence file at all · hard platform mismatch
-- **CAUTION** — very few users · dead over a year · AGPL/source-available · low-star fork of a famous
-  upstream · install-time code execution · ambiguous platform
-- **OK** — none of the above fired
+- **STOP** — does not exist · disabled · no licence file at all
+- **CAUTION** — very few users (<25 stars) · dead over a year · stale archive (>2y) · AGPL/source-available/unrecognised licence · multiple licence files · low-star fork of an upstream repo · platform mismatch · claim mismatch
+- **OK** — none of the above fired (note: `--deep` install-time execution findings are reported separately in the deep block, not in the verdict)
 - **unchecked** — the check could not run. **This is not a pass.** Say so out loud.
 
 Exit codes: `0` clean · `1` at least one STOP · `2` the run itself failed or was partial.

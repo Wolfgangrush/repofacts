@@ -38,6 +38,7 @@ from repofacts.quality import (
     _check_release_cadence,
     _check_semver_adherence,
     _check_tests_present,
+    _count_go_deps,
     _count_python_deps,
     _looks_like_test_path,
     _tag_is_semver,
@@ -148,6 +149,13 @@ def test_ci_configured_unchecked_when_paths_and_files_both_empty():
     assert _check_ci_configured(facts()).status == STATUS_UNCHECKED
 
 
+def test_ci_configured_fail_when_workflows_dir_confirmed_missing():
+    """Confirmed 404 on .github/workflows -> fail (not unchecked)."""
+    f = _check_ci_configured(facts(workflow_paths=[], workflow_files={}, has_workflows_dir=False))
+    assert f.status == STATUS_FAIL
+    assert "no .github/workflows" in f.reason
+
+
 def test_ci_configured_paths_present_but_contents_not_fetched():
     """workflow_paths non-empty and workflow_files empty means CONTENTS WERE
     NOT FETCHED. MUST NOT render as 'workflows are empty' (a false fail).
@@ -225,6 +233,14 @@ def test_documentation_not_fetched_remains_unchecked():
     f = _check_documentation(q)
     assert f.status == STATUS_UNCHECKED
     assert "no README" not in f.reason
+
+
+def test_documentation_long_readme_without_tree_does_not_claim_no_docs_dir():
+    """Missing tree must not assert 'no docs/ dir' + WARN when README is >= 1000 chars."""
+    f = _check_documentation(facts(readme_length=2500, tree_entries=[]))
+    assert f.status == STATUS_UNCHECKED
+    assert "no docs/ dir" not in f.reason
+    assert "tree not fetched" in f.reason
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +414,14 @@ def test_issue_responsiveness_empty_unchecked():
     assert _check_issue_responsiveness(facts()).status == STATUS_UNCHECKED
 
 
+def test_issue_responsiveness_differentiates_over_one_week():
+    warn_f = _check_issue_responsiveness(facts(issue_response_hours=[48.0]))
+    fail_f = _check_issue_responsiveness(facts(issue_response_hours=[200.0]))
+    assert warn_f.status == STATUS_WARN
+    assert fail_f.status == STATUS_FAIL
+    assert ">1w" in fail_f.reason
+
+
 # ---------------------------------------------------------------------------
 # 10. ContributorConcentration
 # ---------------------------------------------------------------------------
@@ -561,6 +585,11 @@ def test_count_python_deps_requirements_txt_ignores_comments():
     """requirements.txt: 2 package lines + 1 '#' comment -> 2."""
     text = "requests>=2.0\nclick\n# a comment\n"
     assert _count_python_deps(text) == 2
+
+
+def test_count_go_deps_handles_require_without_space():
+    go_mod = "module example.com/app\nrequire(\n\tgithub.com/a/b v1.0.0\n\tgithub.com/c/d v2.0.0\n)\n"
+    assert _count_go_deps(go_mod) == 2
 
 
 # ---------------------------------------------------------------------------

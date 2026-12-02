@@ -27,6 +27,7 @@ Design rules (mirroring the rest of the package):
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import tomllib
@@ -261,6 +262,8 @@ def _classify_floating(spec: str) -> str | None:
         return "tilde"
     if s.startswith(">=") or s.startswith(">"):
         return "gte"
+    if s.startswith("@"):
+        return "branch"
     return None
 
 
@@ -404,6 +407,56 @@ def _parse_package_json(filename: str, body: str, sim: InstallSimulation) -> Non
                 ))
 
 
+_PEP508_RE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9_.\-]*)"
+    r"(?:\[[^\]]*\])?"
+    r"\s*(?:@\s*(.+)|\(\s*([<>=!~][^)]*)\s*\)|([<>=!~].*))?$"
+)
+
+
+def _parse_pep508_entry(entry: str) -> tuple[str, str] | None:
+    """Parse one PEP 508 requirement string into ``(name, spec)``."""
+    base = entry.split(";", 1)[0].strip()
+    if not base:
+        return None
+    m = _PEP508_RE.match(base)
+    if not m:
+        return None
+    name = m.group(1)
+    if m.group(2):
+        spec = "@ " + m.group(2).strip()
+    else:
+        raw_spec = m.group(3) or m.group(4) or ""
+        spec = raw_spec.strip() or "any"
+    return name, spec
+
+
+def _record_pypi_dep(
+    filename: str,
+    line_no: int | None,
+    name: str,
+    spec: str,
+    sim: InstallSimulation,
+) -> None:
+    """Append one PyPI dependency and floating classification to ``sim``."""
+    sim.declared.append(DeclaredDep(
+        ecosystem="pypi",
+        name=name,
+        spec=spec,
+        source=filename,
+        line_no=line_no,
+    ))
+    reason = _classify_floating(spec) if spec != "any" else "missing"
+    if reason is not None:
+        sim.floating.append(FloatingDep(
+            ecosystem="pypi",
+            name=name,
+            spec=spec if spec != "any" else "",
+            reason=reason,
+            source=filename,
+        ))
+
+
 def _parse_requirements_txt(filename: str, body: str, sim: InstallSimulation) -> None:
     """Parse requirements.txt line by line, best-effort."""
     for line_no, raw in enumerate(body.splitlines(), start=1):
@@ -412,88 +465,152 @@ def _parse_requirements_txt(filename: str, body: str, sim: InstallSimulation) ->
             continue
         if line.startswith("-") or line.startswith("--"):
             continue
-        m = re.match(r"^([A-Za-z0-9_.\-]+)\s*([<>=!~].*)?$", line)
-        if not m:
+        parsed = _parse_pep508_entry(line)
+        if parsed is None:
             sim.unparsed.append(f"{filename}:{line_no}: could not parse {raw!r}")
             continue
-        name = m.group(1)
-        spec = (m.group(2) or "").strip() or "any"
-        sim.declared.append(DeclaredDep(
-            ecosystem="pypi",
-            name=name,
-            spec=spec,
-            source=filename,
-            line_no=line_no,
-        ))
-        reason = _classify_floating(spec) if spec != "any" else "missing"
-        if reason is not None:
-            sim.floating.append(FloatingDep(
-                ecosystem="pypi",
-                name=name,
-                spec=spec if spec != "any" else "",
-                reason=reason,
-                source=filename,
-            ))
+        name, spec = parsed
+        _record_pypi_dep(filename, line_no, name, spec, sim)
+
+
+def _iter_module_scope_nodes(stmts: list[ast.stmt]):
+    """Yield AST nodes at module scope, never descending into def/class/lambda."""
+    stack: list[ast.AST] = list(reversed(stmts))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        yield node
+        for child in reversed(list(ast.iter_child_nodes(node))):
+            if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                stack.append(child)
+
+
+def _extract_string_sequence(
+    node: ast.AST,
+    static_lists: dict[str, ast.List | ast.Tuple | ast.Set],
+) -> list[tuple[str, int]] | None:
+    """Return ``[(string, line_no), ...]`` for a static sequence AST node, or None."""
+    if isinstance(node, ast.Name) and node.id in static_lists:
+        node = static_lists[node.id]
+    if not isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return None
+    out: list[tuple[str, int]] = []
+    for elt in node.elts:
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+            out.append((elt.value, getattr(elt, "lineno", node.lineno)))
+    return out
 
 
 def _parse_setup_py(filename: str, body: str, sim: InstallSimulation) -> None:
-    """Best-effort static analysis of setup.py. Never executes.
+    """Best-effort static analysis of setup.py via AST. Never executes.
 
-    Looks for install_requires=[...], cmdclass={...}, and top-level
-    os.system / subprocess. calls. We are intentionally conservative: if
-    we cannot prove a construct is at module scope we do NOT flag it,
-    because a false positive here would mean yelling at every library
-    that happens to call subprocess inside a helper function.
+    Looks for install_requires=[...], cmdclass={...}, and module-scope
+    os.system / subprocess. calls. We are intentionally conservative: calls
+    inside functions or classes are not flagged.
     """
-    install_requires_re = re.compile(
-        r"install_requires\s*=\s*\(?\s*\[(.*?)\]\s*\)?",
-        re.DOTALL,
-    )
-    m = install_requires_re.search(body)
-    if m:
-        inner = m.group(1)
-        for entry in re.findall(r"""["']([^"']+)["']""", inner):
-            name, _, spec = entry.partition(" ")
-            sim.declared.append(DeclaredDep(
-                ecosystem="pypi",
-                name=name,
-                spec=spec.strip() or "any",
-                source=filename,
-                line_no=_line_of(body, m.start()),
-            ))
-            reason = _classify_floating(spec.strip()) if spec.strip() else "missing"
-            if reason is not None:
-                sim.floating.append(FloatingDep(
+    try:
+        tree = ast.parse(body)
+    except SyntaxError as exc:
+        sim.unparsed.append(f"{filename}: invalid Python syntax ({exc.msg} at line {exc.lineno})")
+        return
+
+    lines = body.splitlines()
+    static_lists: dict[str, ast.List | ast.Tuple | ast.Set] = {}
+    os_system_names: set[str] = set()
+    subprocess_names: set[str] = set()
+    seen_install_requires = False
+    seen_cmdclass = False
+
+    def _line_quote(line_no: int) -> str:
+        if 1 <= line_no <= len(lines):
+            return lines[line_no - 1].strip()[:200]
+        return ""
+
+    for node in _iter_module_scope_nodes(tree.body):
+        if isinstance(node, ast.ImportFrom):
+            if node.module == "os":
+                for alias in node.names:
+                    if alias.name == "system":
+                        os_system_names.add(alias.asname or alias.name)
+            elif node.module == "subprocess":
+                for alias in node.names:
+                    subprocess_names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    if isinstance(node.value, (ast.List, ast.Tuple, ast.Set)):
+                        static_lists[target.id] = node.value
+                    if target.id == "install_requires" and not seen_install_requires:
+                        items = _extract_string_sequence(node.value, static_lists)
+                        if items is not None:
+                            seen_install_requires = True
+                            for entry, ln in items:
+                                parsed = _parse_pep508_entry(entry)
+                                if parsed is None:
+                                    sim.unparsed.append(f"{filename}:{ln}: could not parse dep {entry!r}")
+                                else:
+                                    _record_pypi_dep(filename, ln, parsed[0], parsed[1], sim)
+                    elif target.id == "cmdclass" and not seen_cmdclass:
+                        seen_cmdclass = True
+                        sim.hooks.append(InstallHook(
+                            ecosystem="pypi",
+                            kind="cmdclass",
+                            name="cmdclass",
+                            quote=_line_quote(node.lineno),
+                            source=filename,
+                            line_no=node.lineno,
+                        ))
+        elif isinstance(node, ast.Call):
+            func = node.func
+            is_setup = (
+                (isinstance(func, ast.Name) and func.id == "setup")
+                or (isinstance(func, ast.Attribute) and func.attr == "setup")
+            )
+            if is_setup:
+                for kw in node.keywords:
+                    if kw.arg == "install_requires":
+                        seen_install_requires = True
+                        items = _extract_string_sequence(kw.value, static_lists)
+                        if items is None:
+                            if not (isinstance(kw.value, ast.Constant) and kw.value.value is None):
+                                sim.unparsed.append(
+                                    f"{filename}:{kw.lineno}: dynamic install_requires cannot be statically parsed"
+                                )
+                        else:
+                            for entry, ln in items:
+                                parsed = _parse_pep508_entry(entry)
+                                if parsed is None:
+                                    sim.unparsed.append(f"{filename}:{ln}: could not parse dep {entry!r}")
+                                else:
+                                    _record_pypi_dep(filename, ln, parsed[0], parsed[1], sim)
+                    elif kw.arg == "cmdclass" and not seen_cmdclass:
+                        if not (isinstance(kw.value, ast.Constant) and kw.value.value is None):
+                            seen_cmdclass = True
+                            sim.hooks.append(InstallHook(
+                                ecosystem="pypi",
+                                kind="cmdclass",
+                                name="cmdclass",
+                                quote=_line_quote(kw.lineno),
+                                source=filename,
+                                line_no=kw.lineno,
+                            ))
+
+            is_dangerous = False
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                if (func.value.id == "os" and func.attr == "system") or func.value.id == "subprocess":
+                    is_dangerous = True
+            elif isinstance(func, ast.Name) and (func.id in os_system_names or func.id in subprocess_names):
+                is_dangerous = True
+            if is_dangerous:
+                sim.hooks.append(InstallHook(
                     ecosystem="pypi",
-                    name=name,
-                    spec=spec.strip(),
-                    reason=reason,
+                    kind="top-level-call",
+                    name="os.system/subprocess",
+                    quote=_line_quote(node.lineno),
                     source=filename,
+                    line_no=node.lineno,
                 ))
-
-    cmdclass_re = re.compile(r"\bcmdclass\s*=\s*\{", re.MULTILINE)
-    cm = cmdclass_re.search(body)
-    if cm:
-        first_line = body[cm.start(): cm.start() + 80].splitlines()[0]
-        sim.hooks.append(InstallHook(
-            ecosystem="pypi",
-            kind="cmdclass",
-            name="cmdclass",
-            quote=first_line,
-            source=filename,
-            line_no=_line_of(body, cm.start()),
-        ))
-
-    for pattern in (r"[^\n]*\bos\.system\s*\(", r"[^\n]*\bsubprocess\."):
-        for mm in re.finditer(pattern, body, re.MULTILINE):
-            sim.hooks.append(InstallHook(
-                ecosystem="pypi",
-                kind="top-level-call",
-                name="os.system/subprocess",
-                quote=mm.group(0).strip()[:200],
-                source=filename,
-                line_no=_line_of(body, mm.start()),
-            ))
 
 
 def _ingest_pypi_dep_entries(
@@ -514,29 +631,14 @@ def _ingest_pypi_dep_entries(
     for entry in entries:
         if not isinstance(entry, str):
             continue
-        m = re.match(r"^([A-Za-z0-9_.\-]+)\s*([<>=!~].*)?$", entry)
-        if not m:
+        parsed = _parse_pep508_entry(entry)
+        if parsed is None:
             sim.unparsed.append(f"{filename}: could not parse {label} {entry!r}")
             continue
-        name = m.group(1)
-        spec = (m.group(2) or "").strip() or "any"
+        name, spec = parsed
         offset = body.find(entry)
-        sim.declared.append(DeclaredDep(
-            ecosystem="pypi",
-            name=name,
-            spec=spec,
-            source=filename,
-            line_no=_line_of(body, offset) if offset >= 0 else None,
-        ))
-        reason = _classify_floating(spec) if spec != "any" else "missing"
-        if reason is not None:
-            sim.floating.append(FloatingDep(
-                ecosystem="pypi",
-                name=name,
-                spec=spec if spec != "any" else "",
-                reason=reason,
-                source=filename,
-            ))
+        line_no = _line_of(body, offset) if offset >= 0 else None
+        _record_pypi_dep(filename, line_no, name, spec, sim)
 
 
 def _parse_pyproject_toml(filename: str, body: str, sim: InstallSimulation) -> None:
@@ -620,19 +722,59 @@ def _parse_cargo_toml(filename: str, body: str, sim: InstallSimulation) -> None:
 
     package = data.get("package")
     if isinstance(package, dict):
-        metadata = package.get("metadata")
-        if isinstance(metadata, dict):
-            build_script = metadata.get("build")
-            if isinstance(build_script, str):
-                offset = body.find(build_script)
-                sim.hooks.append(InstallHook(
-                    ecosystem="cargo",
-                    kind="build-rs",
-                    name="Cargo.metadata.build",
-                    quote=f'build = "{build_script}"',
-                    source=filename,
-                    line_no=_line_of(body, offset) if offset >= 0 else None,
-                ))
+        build_script = package.get("build")
+        if isinstance(build_script, str) and build_script.strip():
+            offset = body.find(build_script)
+            sim.hooks.append(InstallHook(
+                ecosystem="cargo",
+                kind="build-rs",
+                name="package.build",
+                quote=f'build = "{build_script}"',
+                source=filename,
+                line_no=_line_of(body, offset) if offset >= 0 else None,
+            ))
+
+    build_deps = data.get("build-dependencies")
+    if isinstance(build_deps, dict) and build_deps:
+        offset = body.find("[build-dependencies]")
+        sim.hooks.append(InstallHook(
+            ecosystem="cargo",
+            kind="build-rs",
+            name="build-dependencies",
+            quote="[build-dependencies]",
+            source=filename,
+            line_no=_line_of(body, offset) if offset >= 0 else None,
+        ))
+
+
+def _record_go_dep(
+    filename: str,
+    line_no: int,
+    name: str,
+    version: str,
+    sim: InstallSimulation,
+) -> None:
+    """Record one Go module dependency without inventing caret semantics."""
+    # go.mod has NO caret semantics. `require foo v1.73.1` is an EXACT pin
+    # (and go.sum hashes it). Strip only the display 'v' prefix.
+    if version.startswith("v") and version[1:2].isdigit():
+        version = version[1:]
+    sim.declared.append(DeclaredDep(
+        ecosystem="go",
+        name=name,
+        spec=version or "any",
+        source=filename,
+        line_no=line_no,
+    ))
+    reason = _classify_floating(version) if version else "missing"
+    if reason is not None:
+        sim.floating.append(FloatingDep(
+            ecosystem="go",
+            name=name,
+            spec=version,
+            reason=reason,
+            source=filename,
+        ))
 
 
 def _parse_go_mod(filename: str, body: str, sim: InstallSimulation) -> None:
@@ -659,80 +801,32 @@ def _parse_go_mod(filename: str, body: str, sim: InstallSimulation) -> None:
             parts = stripped.split()
             name = parts[0]
             version = parts[1] if len(parts) >= 2 else ""
-            # go.mod has NO caret semantics. `require foo v1.73.1` is an
-            # EXACT pin (and go.sum hashes it). Rewriting it to `^1.73.1`
-            # made every Go dependency look floating — 296 false positives
-            # on ossf/scorecard. Strip the display `v`, keep it exact.
-            if version.startswith("v") and version[1:2].isdigit():
-                version = version[1:]
-            sim.declared.append(DeclaredDep(
-                ecosystem="go",
-                name=name,
-                spec=version or "any",
-                source=filename,
-                line_no=line_no,
-            ))
-            reason = _classify_floating(version) if version else "missing"
-            if reason is not None:
-                sim.floating.append(FloatingDep(
-                    ecosystem="go",
-                    name=name,
-                    spec=version,
-                    reason=reason,
-                    source=filename,
-                ))
+            _record_go_dep(filename, line_no, name, version, sim)
             continue
         # Block start: "require (" with no closing ")" on the same line.
         if stripped.startswith("require") and "(" in stripped and ")" not in stripped:
             in_block = True
             tail = stripped.split("(", 1)[1].strip()
-            if tail:
+            if tail and not tail.startswith("//"):
                 parts = tail.split()
                 name = parts[0]
                 version = parts[1] if len(parts) >= 2 else ""
-                if version.startswith("v") and version[1:2].isdigit():
-                    version = "^" + version[1:]
-                sim.declared.append(DeclaredDep(
-                    ecosystem="go",
-                    name=name,
-                    spec=version or "any",
-                    source=filename,
-                    line_no=line_no,
-                ))
-                reason = _classify_floating(version) if version else "missing"
-                if reason is not None:
-                    sim.floating.append(FloatingDep(
-                        ecosystem="go",
-                        name=name,
-                        spec=version,
-                        reason=reason,
-                        source=filename,
-                    ))
+                _record_go_dep(filename, line_no, name, version, sim)
+            continue
+        # Single-line parenthesised: "require (foo v1.2.3)".
+        if stripped.startswith("require") and "(" in stripped and ")" in stripped:
+            tail = stripped.split("(", 1)[1].rsplit(")", 1)[0].strip()
+            if tail and not tail.startswith("//"):
+                parts = tail.split()
+                name = parts[0]
+                version = parts[1] if len(parts) >= 2 else ""
+                _record_go_dep(filename, line_no, name, version, sim)
             continue
         # Single-line: "require <path> <version>".
-        if stripped.startswith("require "):
+        if stripped.startswith(("require ", "require\t")):
             parts = stripped.split()
-            if len(parts) >= 3:
-                name = parts[1]
-                version = parts[2]
-                if version.startswith("v") and version[1:2].isdigit():
-                    version = "^" + version[1:]
-                sim.declared.append(DeclaredDep(
-                    ecosystem="go",
-                    name=name,
-                    spec=version,
-                    source=filename,
-                    line_no=line_no,
-                ))
-                reason = _classify_floating(version)
-                if reason is not None:
-                    sim.floating.append(FloatingDep(
-                        ecosystem="go",
-                        name=name,
-                        spec=version,
-                        reason=reason,
-                        source=filename,
-                    ))
+            if len(parts) >= 3 and parts[0] == "require":
+                _record_go_dep(filename, line_no, parts[1], parts[2], sim)
 
 
 def _detect_build_rs(manifests: dict[str, str], sim: InstallSimulation) -> None:
@@ -741,8 +835,8 @@ def _detect_build_rs(manifests: dict[str, str], sim: InstallSimulation) -> None:
     Cargo runs ``build.rs`` at compile time. We do not parse the file —
     just its presence in the manifest map is the signal.
     """
-    for name in manifests:
-        if name.endswith("build.rs") or name.endswith("Build.rs"):
+    for name in sorted(manifests):
+        if name.rsplit("/", 1)[-1].lower() == "build.rs":
             body = manifests[name]
             first_meaningful = ""
             for line in body.splitlines():
@@ -769,6 +863,7 @@ _PARSERS = (
     ("Cargo.toml", _parse_cargo_toml),
     ("go.mod", _parse_go_mod),
 )
+_PARSERS_BY_BASENAME = {name.lower(): fn for name, fn in _PARSERS}
 
 
 def simulate_install(manifests: dict[str, str]) -> InstallSimulation:
@@ -777,9 +872,10 @@ def simulate_install(manifests: dict[str, str]) -> InstallSimulation:
     Parameters
     ----------
     manifests:
-        Mapping from filename (e.g. ``"package.json"``) to its contents as a
-        string. The caller is responsible for fetching them — this function
-        never reads a file.
+        Mapping from filename or repo-relative path (e.g. ``"package.json"``
+        or ``"apps/web/package.json"``) to its contents as a string. The
+        caller is responsible for fetching them — this function never reads
+        a file.
 
     Returns
     -------
@@ -792,9 +888,11 @@ def simulate_install(manifests: dict[str, str]) -> InstallSimulation:
     sim = InstallSimulation()
     sim.manifests_seen = sorted(manifests.keys())
 
-    for filename, parser in _PARSERS:
-        if filename in manifests:
-            parser(filename, manifests[filename], sim)
+    for path in sim.manifests_seen:
+        basename = path.rsplit("/", 1)[-1].lower()
+        parser = _PARSERS_BY_BASENAME.get(basename)
+        if parser is not None:
+            parser(path, manifests[path], sim)
 
     _detect_build_rs(manifests, sim)
 
@@ -985,7 +1083,7 @@ def _spec_satisfies(spec: str, version: str) -> tuple[str, str]:
             # npm tilde: ~1.2.3 -> >=1.2.3 <1.3.0
             if len(target) < 2:
                 return "unparsed", f"~ needs at least 2 version parts; got {raw_ver!r}"
-            ceil = target[:-1] + [target[-1] + 1]
+            ceil = [target[0], target[1] + 1] + [0] * (len(target) - 2)
             ok = (
                 _cmp_versions(parsed_v, target) >= 0
                 and _cmp_versions(parsed_v, ceil) < 0
@@ -1134,42 +1232,47 @@ def simulate_conflicts(
     # installed, OR via a separate manifest parse — but for purity the
     # caller passes them in through the ``installed`` mapping under
     # conventional keys: "__python__", "__node__", "__rust__".
-    py_decl = None
-    node_decl = None
-    rust_decl = None
+    seen_floors: set[tuple[str, str]] = set()
     if isinstance(repo_deps, dict):
-        pyproject = repo_deps.get("pyproject.toml")
-        if pyproject:
-            try:
-                data = tomllib.loads(pyproject)
-            except tomllib.TOMLDecodeError:
-                data = {}
-            project = data.get("project") if isinstance(data, dict) else None
-            if isinstance(project, dict):
-                py_decl = project.get("requires-python")
-        package_json = repo_deps.get("package.json")
-        if package_json:
-            try:
-                pj = json.loads(package_json)
-            except json.JSONDecodeError:
-                pj = None
-            if isinstance(pj, dict):
-                engines = pj.get("engines")
-                if isinstance(engines, dict):
-                    node_decl = engines.get("node")
-        cargo = repo_deps.get("Cargo.toml")
-        if cargo:
-            try:
-                ct = tomllib.loads(cargo)
-            except tomllib.TOMLDecodeError:
-                ct = {}
-            if isinstance(ct, dict):
-                package = ct.get("package")
-                if isinstance(package, dict):
-                    rust_decl = package.get("rust-version")
-
-    _check_runtime_floor("python", py_decl, installed_lc.get("__python__"), sim)
-    _check_runtime_floor("node", node_decl, installed_lc.get("__node__"), sim)
-    _check_runtime_floor("rust", rust_decl, installed_lc.get("__rust__"), sim)
+        for path in sorted(repo_deps):
+            body = repo_deps[path]
+            if not body:
+                continue
+            basename = path.rsplit("/", 1)[-1].lower()
+            if basename == "pyproject.toml":
+                try:
+                    data = tomllib.loads(body)
+                except tomllib.TOMLDecodeError:
+                    data = {}
+                project = data.get("project") if isinstance(data, dict) else None
+                if isinstance(project, dict):
+                    py_decl = project.get("requires-python")
+                    if py_decl and ("python", py_decl) not in seen_floors:
+                        seen_floors.add(("python", py_decl))
+                        _check_runtime_floor("python", py_decl, installed_lc.get("__python__"), sim)
+            elif basename == "package.json":
+                try:
+                    pj = json.loads(body)
+                except json.JSONDecodeError:
+                    pj = None
+                if isinstance(pj, dict):
+                    engines = pj.get("engines")
+                    if isinstance(engines, dict):
+                        node_decl = engines.get("node")
+                        if node_decl and ("node", node_decl) not in seen_floors:
+                            seen_floors.add(("node", node_decl))
+                            _check_runtime_floor("node", node_decl, installed_lc.get("__node__"), sim)
+            elif basename == "cargo.toml":
+                try:
+                    ct = tomllib.loads(body)
+                except tomllib.TOMLDecodeError:
+                    ct = {}
+                if isinstance(ct, dict):
+                    package = ct.get("package")
+                    if isinstance(package, dict):
+                        rust_decl = package.get("rust-version")
+                        if rust_decl and ("rust", rust_decl) not in seen_floors:
+                            seen_floors.add(("rust", rust_decl))
+                            _check_runtime_floor("rust", rust_decl, installed_lc.get("__rust__"), sim)
 
     return sim

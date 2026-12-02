@@ -499,3 +499,16 @@ def test_extract_claims_on_text_with_no_refs_returns_nothing():
     """
     text = "Some library out there has 12.4k stars and an MIT licence.\n"
     assert extract_claims(text, []) == [], "claims must never be emitted without a repo to own them"
+
+
+def test_noassertion_is_unchecked_and_elv2_matches_elastic_2_0():
+    facts_noa = RepoFacts(owner="team", repo="project", license_spdx="NOASSERTION")
+    diffs_elv2 = diff_claims([_license_claim("ELv2")], {"team/project": facts_noa})
+    assert diffs_elv2[0].match is None
+
+    diffs_same = diff_claims([_license_claim("NOASSERTION")], {"team/project": facts_noa})
+    assert diffs_same[0].match is True
+
+    facts_elastic = RepoFacts(owner="team", repo="project", license_spdx="Elastic-2.0")
+    diffs_alias = diff_claims([_license_claim("ELv2")], {"team/project": facts_elastic})
+    assert diffs_alias[0].match is True

@@ -161,6 +161,21 @@ def extract_claims(text: str, refs: list[RepoRef]) -> list[dict]:
     return out
 
 
+_SPDX_ALIASES: dict[str, str] = {
+    "ELV2": "ELASTIC-2.0",
+    "BSL-1.1": "BUSL-1.1",
+}
+
+_UNIDENTIFIED_LICENCE_SENTINELS = frozenset({"", "NOASSERTION", "OTHER", "NONE"})
+
+
+def _normalise_spdx(token: str) -> str:
+    """Normalise an SPDX token for comparison (suffixes, case, aliases)."""
+    stripped = re.sub(r"(-only|-or-later)$", "", token.strip(), flags=re.IGNORECASE)
+    upper = stripped.upper()
+    return _SPDX_ALIASES.get(upper, upper)
+
+
 def diff_claims(
     claims: list[dict], facts_by_full: dict[str, RepoFacts]
 ) -> list[ClaimDiff]:
@@ -209,12 +224,15 @@ def diff_claims(
             ))
         elif c["claim_type"] == "license":
             actual = facts.license_spdx
-            # Strip any ``-only`` / ``-or-later`` suffix before comparing.
-            norm = re.sub(r"(-only|-or-later)$", "", actual or "", flags=re.IGNORECASE)
-            claimed_norm = re.sub(
-                r"(-only|-or-later)$", "", c["claimed_value"], flags=re.IGNORECASE
-            )
-            match = (norm.upper() == claimed_norm.upper()) if actual else None
+            claimed_norm = _normalise_spdx(c["claimed_value"])
+            if actual is None:
+                match = None
+            else:
+                actual_norm = _normalise_spdx(actual)
+                if actual_norm in _UNIDENTIFIED_LICENCE_SENTINELS:
+                    match = True if claimed_norm == actual_norm else None
+                else:
+                    match = actual_norm == claimed_norm
             diffs.append(ClaimDiff(
                 full_name=full,
                 raw=c.get("raw", ""),

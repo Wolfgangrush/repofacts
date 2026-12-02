@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import pytest  # noqa: E402
 
 from repofacts import cli  # noqa: E402
-from repofacts.models import RepoFacts  # noqa: E402
+from repofacts.models import DeepFacts, RepoFacts  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +76,10 @@ def wire_one_repo(monkeypatch):
     monkeypatch.setattr(
         cli, "fetch_all",
         lambda refs, token, *, workers=8, want_readme=True: ([_healthy_facts()], False),
+    )
+    monkeypatch.setattr(
+        cli, "fetch_deep_facts",
+        MagicMock(side_effect=AssertionError("deep fetcher must not run on the fast path")),
     )
     monkeypatch.setattr(
         cli, "fetch_security_facts",
@@ -484,8 +488,13 @@ def test_deep_flag_runs_battery_and_never_reports_a_pass_it_did_not_earn(
     """
     from repofacts.models import QualityFacts, SecurityFacts
 
+    deep_calls: list[tuple[str, str]] = []
     sec_calls: list[tuple[str, str]] = []
     qua_calls: list[tuple[str, str]] = []
+
+    def fake_deep(client, owner, repo, *, facts=None, now=None):
+        deep_calls.append((owner, repo))
+        return DeepFacts(owner=owner, repo=repo, fetched_at=now)
 
     def fake_sec(client, owner, repo, *, facts=None, now=None):
         sec_calls.append((owner, repo))
@@ -500,6 +509,7 @@ def test_deep_flag_runs_battery_and_never_reports_a_pass_it_did_not_earn(
         cli, "fetch_all",
         lambda refs, token, *, workers=8, want_readme=True: ([_healthy_facts()], False),
     )
+    monkeypatch.setattr(cli, "fetch_deep_facts", fake_deep)
     monkeypatch.setattr(cli, "fetch_security_facts", fake_sec)
     monkeypatch.setattr(cli, "fetch_quality_facts", fake_qua)
     monkeypatch.setattr(cli, "GitHubClient", MagicMock())
@@ -523,6 +533,7 @@ def test_deep_flag_runs_battery_and_never_reports_a_pass_it_did_not_earn(
     assert rc == cli.EXIT_OK
 
     # 1. The battery really ran, and the renderer got a real dict.
+    assert deep_calls == [("acme", "widget")], deep_calls
     assert sec_calls == [("acme", "widget")], sec_calls
     assert qua_calls == [("acme", "widget")], qua_calls
     deep = seen["deep_by_full"]
@@ -591,3 +602,99 @@ def test_unreadable_input_exits_partial_not_traceback(monkeypatch, tmp_path, cap
         assert rc != cli.EXIT_STOP, f"{bad.name} must not look like a STOP verdict"
         assert err.startswith("repofacts: "), (bad.name, err)
         assert out == "", (bad.name, out)
+
+
+# ---------------------------------------------------------------------------
+# F-02 / F-07 / F-09: --deep rate limit, 404 skip, budget gate, runtime floors
+# ---------------------------------------------------------------------------
+
+
+def test_deep_rate_limit_sets_partial_and_exits_2(monkeypatch, capsys):
+    """RateLimitError during --deep must surface fetch_error, partial=True, and exit 2."""
+    monkeypatch.setattr(cli, "discover_token", lambda token_env=None, env=None: (None, "none"))
+    monkeypatch.setattr(
+        cli, "fetch_all",
+        lambda refs, token, *, workers=8, want_readme=True: ([_healthy_facts()], False),
+    )
+    monkeypatch.setattr(cli, "GitHubClient", MagicMock())
+
+    def raise_rl(client, owner, repo, *, facts=None, now=None):
+        raise cli.RateLimitError(reset=1700000000)
+
+    monkeypatch.setattr(cli, "fetch_deep_facts", raise_rl)
+    _feed(monkeypatch, URL_INPUT)
+    rc = cli.main(["--deep", "--json"])
+    assert rc == cli.EXIT_PARTIAL
+    out, err = capsys.readouterr()
+    obj = json.loads(out)
+    assert obj["partial"] is True
+    assert "rate limited" in obj["assessments"][0]["deep"]["fetch_error"]
+    assert "partial" in err.lower()
+
+
+def test_deep_skips_404_repos_and_checks_deep_budget(monkeypatch, capsys):
+    """404 repos skip deep fetching; insufficient --deep budget aborts before fetch_all."""
+    missing = _healthy_facts()
+    missing.exists = False
+    monkeypatch.setattr(cli, "discover_token", lambda token_env=None, env=None: (None, "none"))
+    monkeypatch.setattr(
+        cli, "fetch_all",
+        lambda refs, token, *, workers=8, want_readme=True: ([missing], False),
+    )
+    deep_mock = MagicMock(side_effect=AssertionError("404 repo must not trigger deep fetch"))
+    monkeypatch.setattr(cli, "fetch_deep_facts", deep_mock)
+    monkeypatch.setattr(cli, "GitHubClient", MagicMock())
+    monkeypatch.setattr(cli, "budget_gate", lambda client, n, cpr: (True, ""))
+
+    _feed(monkeypatch, URL_INPUT)
+    rc = cli.main(["--deep", "--json"])
+    assert rc == cli.EXIT_STOP
+    assert deep_mock.call_count == 0
+    obj = json.loads(capsys.readouterr().out)
+    assert obj["assessments"][0]["deep"] is None
+
+    # Insufficient budget for --deep aborts with exit 2 before fetch_all runs.
+    seen_budget = []
+
+    def deny_gate(client, num_refs, calls_per_ref):
+        seen_budget.append((num_refs, calls_per_ref))
+        return False, "only 5 requests remaining, need 27; rate-limit resets at 2026-01-01"
+
+    monkeypatch.setattr(cli, "budget_gate", deny_gate)
+    monkeypatch.setattr(
+        cli, "fetch_all",
+        MagicMock(side_effect=AssertionError("fetch_all must not run when deep budget denied")),
+    )
+    _feed(monkeypatch, URL_INPUT)
+    rc2 = cli.main(["--deep"])
+    assert rc2 == cli.EXIT_PARTIAL
+    assert seen_budget[0][1] > 2
+
+
+def test_deep_passes_manifests_to_simulate_conflicts_for_runtime_floors(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "discover_token", lambda token_env=None, env=None: (None, "none"))
+    monkeypatch.setattr(
+        cli, "fetch_all",
+        lambda refs, token, *, workers=8, want_readme=True: ([_healthy_facts()], False),
+    )
+    monkeypatch.setattr(cli, "GitHubClient", MagicMock())
+    monkeypatch.setattr(cli, "budget_gate", lambda client, n, cpr: (True, ""))
+    monkeypatch.setattr(
+        cli, "fetch_deep_facts",
+        lambda client, owner, repo, *, facts=None, now=None: DeepFacts(
+            owner=owner,
+            repo=repo,
+            fetched_at=now,
+            manifests={"pyproject.toml": '[project]\nname = "w"\nrequires-python = ">=3.11"\n'},
+        ),
+    )
+    monkeypatch.setattr(cli, "fetch_security_facts", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "fetch_quality_facts", lambda *a, **kw: None)
+
+    _feed(monkeypatch, URL_INPUT)
+    rc = cli.main(["--deep", "--json"])
+    assert rc == cli.EXIT_OK
+    obj = json.loads(capsys.readouterr().out)
+    floors = obj["assessments"][0]["deep"]["conflicts"]["runtime_floors"]
+    assert floors and floors[0]["language"] == "python"
+    assert floors[0]["declared"] == ">=3.11"

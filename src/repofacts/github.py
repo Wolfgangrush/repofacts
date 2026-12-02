@@ -18,6 +18,8 @@ Implementation notes:
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
+import contextvars
 import gzip
 import http.client
 import base64
@@ -25,20 +27,25 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
 
+from . import __version__
 from .models import DeepFacts, QualityFacts, RepoFacts, RepoRef, SecurityFacts
 
 
 GITHUB_API_HOST = "api.github.com"
 API_BASE = f"https://{GITHUB_API_HOST}"
 
-# GitHub PAT shape: ``gh[pous]_<36+ alnum>``. Includes ``gho_`` (OAuth), which
-# is exactly what the ``gh`` CLI issues. Validating before sending prevents
-# the "help text sent as Bearer token → baffling 401" failure mode.
-TOKEN_PATTERN = re.compile(r"^gh[pous]_[A-Za-z0-9]{36,}$")
+# GitHub PAT shape: classic ``gh[pous]_<36+ alnum>`` (including ``gho_``
+# issued by ``gh``) and fine-grained ``github_pat_<36+ alnum/_>``.
+# Validating before sending prevents the "help text sent as Bearer token →
+# baffling 401" failure mode.
+TOKEN_PATTERN = re.compile(
+    r"^(?:gh[pous]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{36,})$"
+)
 
 
 # ----- Errors -------------------------------------------------------------
@@ -121,20 +128,27 @@ def discover_token(
     """
     e = env if env is not None else os.environ
 
-    def lookup(name: str) -> str | None:
+    def lookup(name: str, *, warn_invalid: bool = False) -> str | None:
         v = e.get(name)
-        if v and _validate_token_shape(v):
-            return v.strip()
+        if v:
+            if _validate_token_shape(v):
+                return v.strip()
+            if warn_invalid:
+                print(
+                    f"repofacts: warn: {name} is set but failed token-shape "
+                    f"validation; ignoring",
+                    file=sys.stderr,
+                )
         return None
 
     # 0. Caller-specified override (treated as the highest priority).
     if token_env:
-        t = lookup(token_env)
+        t = lookup(token_env, warn_invalid=True)
         if t is not None:
             return t, token_env
 
     # 1-2. The repo-facts-local envs come first on purpose.
-    if (t := lookup("REPOFACTS_TOKEN")) is not None:
+    if (t := lookup("REPOFACTS_TOKEN", warn_invalid=True)) is not None:
         return t, "REPOFACTS_TOKEN"
     if (t := lookup("GH_TOKEN")) is not None:
         return t, "GH_TOKEN"
@@ -201,7 +215,7 @@ class GitHubClient:
     Construct one per worker thread. ``conn`` may be injected for testing.
     """
 
-    USER_AGENT = "repofacts/0.1.0"
+    USER_AGENT = f"repofacts/{__version__}"
 
     def __init__(
         self,
@@ -298,14 +312,9 @@ class GitHubClient:
                         transient_retried_after = True
                         continue  # try the same call once more
 
-                # 403 *and* 429 signal a hard limit — RateLimitError's
-                # contract says "403/429 with X-RateLimit-Remaining == 0".
-                # 429 is what GitHub's secondary rate limiter returns; handing
-                # it back as an ordinary status made the run look merely
-                # broken instead of merely incomplete.
                 if (
-                    status in (403, 429)
-                    and headers.get("X-RateLimit-Remaining") == "0"
+                    status == 429
+                    or (status == 403 and headers.get("X-RateLimit-Remaining") == "0")
                 ):
                     reset_raw = headers.get("X-RateLimit-Reset", "0")
                     try:
@@ -320,9 +329,14 @@ class GitHubClient:
 
                 return status, headers, raw
 
-            except (http.client.RemoteDisconnected, ConnectionResetError, OSError) as e:
+            except (http.client.HTTPException, ConnectionResetError, OSError) as e:
                 last_err = e
-                self._conn = None  # force reconnect
+                if self._conn is not None:
+                    try:
+                        self._conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None  # force reconnect
                 time.sleep(0.5 * attempt)
 
         raise HTTPStatusError(0, full_url, body=str(last_err))
@@ -465,6 +479,8 @@ def fetch_repo_readme(
         except Exception:
             return "binary", None
 
+    text = _unwrap_contents_envelope(text)
+
     if not text:
         return "missing", None
 
@@ -534,12 +550,16 @@ def budget_gate(
     return True, ""
 
 
+DEEP_CALLS_PER_REF = 25
+
+
 def fetch_all(
     refs: list[RepoRef],
     token: str | None,
     *,
     workers: int = 8,
     want_readme: bool = True,
+    deep: bool = False,
 ) -> tuple[list[RepoFacts], bool]:
     """Fetch facts for every ref in parallel.
 
@@ -557,7 +577,7 @@ def fetch_all(
     # Pool of clients — each worker owns one connection.
     clients = [GitHubClient(token) for _ in range(workers)]
 
-    calls_per_ref = 2 if want_readme else 1
+    calls_per_ref = (2 if want_readme else 1) + (DEEP_CALLS_PER_REF if deep else 0)
     try:
         ok, msg = budget_gate(clients[0], len(refs), calls_per_ref)
     except Exception as e:
@@ -665,7 +685,7 @@ _RENOVATE_PATHS = (
 # Manifest file basenames we scan for, with a per-ecosystem parser hint.
 _MANIFEST_BASENAMES = (
     "package.json", "pyproject.toml", "setup.py", "requirements.txt",
-    "Cargo.toml", "go.mod",
+    "Cargo.toml", "go.mod", "build.rs",
 )
 
 def _default_branch_of(
@@ -677,6 +697,8 @@ def _default_branch_of(
     """
     try:
         status, _, data = client.get_json(f"/repos/{owner}/{repo}")
+    except (RateLimitError, HTTPStatusError):
+        raise
     except Exception:
         return fallback
     if status != 200 or not isinstance(data, dict):
@@ -765,10 +787,11 @@ def _fetch_releases(
 
 def _list_workflow_paths(
     client: GitHubClient, owner: str, repo: str
-) -> list[str]:
+) -> list[str] | None:
     """Return the paths of all files under ``.github/workflows/``.
 
-    Returns an empty list if the directory is missing or unreadable.
+    Returns ``[]`` on a confirmed 404 (directory missing) or empty directory,
+    and ``None`` if the lookup failed or returned an unexpected payload.
     """
     try:
         status, _, data = client.get_json(
@@ -777,9 +800,11 @@ def _list_workflow_paths(
     except (RateLimitError, HTTPStatusError):
         raise
     except Exception:
+        return None
+    if status == 404:
         return []
     if status != 200 or not isinstance(data, list):
-        return []
+        return None
     return [
         entry["path"]
         for entry in data
@@ -1184,9 +1209,10 @@ def _fetch_issue_response_hours(
     whole run down. Empty list if the endpoint or any per-issue call
     fails — the assessor maps empty to ``unchecked``.
     """
+    fetch_per_page = min(100, max(30, max_issues * 5))
     try:
         status, _, data = client.get_json(
-            f"/repos/{owner}/{repo}/issues?state={state}&per_page={max_issues}"
+            f"/repos/{owner}/{repo}/issues?state={state}&per_page={fetch_per_page}"
         )
     except (RateLimitError, HTTPStatusError):
         raise
@@ -1206,13 +1232,19 @@ def _fetch_issue_response_hours(
         comments = issue.get("comments", 0)
         if not created_at or not comments:
             continue
+        issue_user = issue.get("user")
+        issue_author = (
+            (issue_user.get("login") or "").lower()
+            if isinstance(issue_user, dict)
+            else ""
+        )
         try:
             issue_no = int(issue.get("number"))
         except (TypeError, ValueError):
             continue
         try:
             cstatus, _, cdata = client.get_json(
-                f"/repos/{owner}/{repo}/issues/{issue_no}/comments?per_page=1"
+                f"/repos/{owner}/{repo}/issues/{issue_no}/comments?per_page=10"
             )
         except (RateLimitError, HTTPStatusError):
             raise
@@ -1220,8 +1252,22 @@ def _fetch_issue_response_hours(
             continue
         if cstatus != 200 or not isinstance(cdata, list) or not cdata:
             continue
-        first = cdata[0]
-        first_at = first.get("created_at") if isinstance(first, dict) else None
+        first_at = None
+        for comment in cdata:
+            if not isinstance(comment, dict):
+                continue
+            cuser = comment.get("user")
+            if isinstance(cuser, dict):
+                clogin = (cuser.get("login") or "").lower()
+                ctype = (cuser.get("type") or "").lower()
+                if ctype == "bot" or clogin.endswith("[bot]"):
+                    continue
+                if issue_author and clogin == issue_author:
+                    continue
+            cand_at = comment.get("created_at")
+            if cand_at:
+                first_at = cand_at
+                break
         if not first_at:
             continue
         # Cheap ISO-8601 → datetime; both endpoints use the same shape.
@@ -1263,7 +1309,19 @@ def _fetch_issue_response_hours(
 # is the unique output of ``fetch_all`` for one repo, and ``now`` is a
 # single UTC datetime captured once per ``run()`` invocation. The cache
 # lives only for the duration of one CLI run — never across runs.
-_DEEP_FACTS_CACHE: dict = {}
+_DEEP_CACHE_VAR: contextvars.ContextVar[
+    tuple[dict, threading.Lock] | None
+] = contextvars.ContextVar("repofacts_deep_cache", default=None)
+
+
+@contextlib.contextmanager
+def deep_cache_scope():
+    """Scope deep-facts memoisation to a single ``_run_deep`` invocation."""
+    token = _DEEP_CACHE_VAR.set(({}, threading.Lock()))
+    try:
+        yield
+    finally:
+        _DEEP_CACHE_VAR.reset(token)
 
 
 def fetch_deep_facts(
@@ -1273,6 +1331,7 @@ def fetch_deep_facts(
     *,
     facts: RepoFacts | None = None,
     now: datetime | None = None,
+    cache: dict | None = None,
 ) -> DeepFacts:
     """Fetch everything the security AND quality assessors need — once.
 
@@ -1323,9 +1382,22 @@ def fetch_deep_facts(
         id(facts) if facts is not None else 0,
         now,
     )
-    cached = _DEEP_FACTS_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    scoped = _DEEP_CACHE_VAR.get()
+    active_cache: dict | None = None
+    active_lock: threading.Lock | None = None
+    if cache is not None:
+        active_cache = cache
+    elif scoped is not None:
+        active_cache, active_lock = scoped
+
+    if active_cache is not None:
+        if active_lock is not None:
+            with active_lock:
+                cached = active_cache.get(cache_key)
+        else:
+            cached = active_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
     deep = DeepFacts(
         owner=owner, repo=repo,
@@ -1368,10 +1440,16 @@ def fetch_deep_facts(
         )
 
         # Workflow files (paths + contents).
-        deep.workflow_paths = _list_workflow_paths(client, owner, repo)
-        deep.workflow_files = _fetch_workflow_contents(
-            client, owner, repo, deep.workflow_paths,
-        )
+        wf_paths = _list_workflow_paths(client, owner, repo)
+        if wf_paths is None:
+            deep.workflow_paths = []
+            deep.has_workflows_dir = None
+        else:
+            deep.workflow_paths = wf_paths
+            deep.has_workflows_dir = bool(wf_paths)
+            deep.workflow_files = _fetch_workflow_contents(
+                client, owner, repo, deep.workflow_paths,
+            )
 
         # Contributors. Always fetched: the quality assessor's
         # ``_check_contributor_concentration`` falls back to the
@@ -1414,14 +1492,19 @@ def fetch_deep_facts(
             deep.latest_check_conclusion = _fetch_check_runs(
                 client, owner, repo, deep.head_sha,
             )
-    except RateLimitError as e:
-        deep.error = f"rate limited; reset={e.reset}"
+    except RateLimitError:
+        raise
     except HTTPStatusError as e:
         deep.error = f"http {e.status}"
     except Exception as e:
         deep.error = f"deep fetch failed: {e}"
 
-    _DEEP_FACTS_CACHE[cache_key] = deep
+    if active_cache is not None:
+        if active_lock is not None:
+            with active_lock:
+                active_cache[cache_key] = deep
+        else:
+            active_cache[cache_key] = deep
     return deep
 
 

@@ -185,3 +185,16 @@ def test_empty_input_returns_two_empty_lists():
         refs, skips = extract_refs(text)
         assert refs == []
         assert skips == []
+
+
+def test_non_repo_github_routes_and_backtick_paths_are_not_extracted():
+    text = (
+        "Browse https://github.com/orgs/google/repositories, "
+        "https://github.com/topics/python, and "
+        "[Sponsor](https://github.com/sponsors/psf).\n"
+        "Edit `src/repofacts`, `tests/test_cli.py`, and send `application/json`.\n"
+        "Real repo: `psf/requests`.\n"
+    )
+    refs, skips = extract_refs(text)
+    assert names(refs) == ["psf/requests"]
+    assert skips  # rejected candidates remain visible in skips

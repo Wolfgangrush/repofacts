@@ -136,7 +136,7 @@ class Assessment:
     verdict: str = "OK"  # OK | CAUTION | STOP
     reasons: list[str] = field(default_factory=list)
     licence_class: str = (
-        "NONE"  # NONE | UNRECOGNISED | PERMISSIVE | COPYLEFT | NETWORK_COPYLEFT | SOURCE_AVAILABLE
+        "NONE"  # NONE | UNRECOGNISED | PERMISSIVE | WEAK_COPYLEFT | COPYLEFT | NETWORK_COPYLEFT | SOURCE_AVAILABLE
     )
     licence_as_of: str = ""  # UTC ISO-8601 timestamp
     platform_check: str = "unchecked"  # checked_clear | checked_conflict | unchecked
@@ -311,6 +311,10 @@ class DeepFacts:
     #: Workflow file *paths* (under ``.github/workflows/``). Used by
     #: CIConfigured.
     workflow_paths: list[str] = field(default_factory=list)
+
+    #: ``True`` if ``.github/workflows`` had entries, ``False`` if confirmed
+    #: 404/empty, ``None`` if the workflow directory lookup did not complete.
+    has_workflows_dir: bool | None = None
 
     #: Tag names from ``/releases`` or ``/tags``. Used by SemVerAdherence.
     tags: list[str] = field(default_factory=list)
